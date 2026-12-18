@@ -1,0 +1,26 @@
+# Build artifacts
+build/
+bin/
+iso_root/
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.iso
+*.img
+*.hdd
+
+# Third-party / downloaded bootloaders
+limine/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
