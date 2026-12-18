@@ -1,6 +1,6 @@
 # MyOS
 
-一个从零开始构建的实验性 **x86_64** 操作系统，用于深入理解计算机底层原理、内核设计与系统编程。
+一个从零开始构建的实验性 **RISC-V (`riscv64`)** 类 Linux / POSIX 风格操作系统，用于深入理解操作系统内核设计、RISC-V 特权级架构与系统编程。
 
 ## 项目文档
 
@@ -8,10 +8,10 @@
 
 ## 当前状态
 
-- [x] 初始化项目仓库与开发计划书
-- [ ] Phase 0: 搭建交叉编译环境与 Hello Kernel（Limine + QEMU）
-- [ ] Phase 1: GDT / IDT 与基础中断、键盘/串口驱动
-- [ ] Phase 2: 物理与虚拟内存管理（PMM / VMM / Heap）
-- [ ] Phase 3: 多任务调度与系统调用
-- [ ] Phase 4: VFS、ELF 加载与 Ring 3 用户态
-- [ ] Phase 5: 简易 Shell 与趣味扩展
+- [x] 初始化项目仓库与开发计划书（RISC-V 64 + 类 Linux / POSIX 架构）
+- [ ] Phase 0: 搭建交叉编译环境与 S-Mode Hello Kernel（OpenSBI + QEMU）
+- [ ] Phase 1: Trap 异常/中断机制、PLIC 与时钟/UART 驱动
+- [ ] Phase 2: 设备树（DTB）解析与 Sv39 虚拟内存管理
+- [ ] Phase 3: 类 Linux 进程模型（`task_struct`）与多任务调度
+- [ ] Phase 4: VFS、ELF64 加载、U-Mode 与 Linux 兼容系统调用
+- [ ] Phase 5: Shell、VirtIO 磁盘驱动与 musl libc / BusyBox 适配
