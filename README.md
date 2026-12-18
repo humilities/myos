@@ -2,6 +2,24 @@
 
 一个从零开始构建的实验性 **RISC-V (`riscv64`)** 类 Linux / POSIX 风格操作系统，用于深入理解操作系统内核设计、RISC-V 特权级架构与系统编程。
 
+## 快速开始（Linux / WSL2）
+
+安装交叉编译工具链与 QEMU：
+
+```bash
+sudo apt update
+sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-misc gdb-multiarch
+```
+
+编译并启动内核：
+
+```bash
+make
+make run
+```
+
+> 退出 QEMU：按 `Ctrl-A` 然后按 `X`，或在内核控制台输入 `halt` 通过 OpenSBI 关机。
+
 ## 项目文档
 
 - [详细开发计划书 (PLAN.md)](./PLAN.md)
@@ -9,8 +27,8 @@
 ## 当前状态
 
 - [x] 初始化项目仓库与开发计划书（RISC-V 64 + 类 Linux / POSIX 架构）
-- [ ] Phase 0: 搭建交叉编译环境与 S-Mode Hello Kernel（OpenSBI + QEMU）
-- [ ] Phase 1: Trap 异常/中断机制、PLIC 与时钟/UART 驱动
+- [x] Phase 0: 搭建构建系统与 S-Mode Hello Kernel（OpenSBI + NS16550A UART + `kprintf`）
+- [x] Phase 1: Trap 异常/中断机制、OpenSBI 时钟、PLIC 与 UART 中断交互控制台
 - [ ] Phase 2: 设备树（DTB）解析与 Sv39 虚拟内存管理
 - [ ] Phase 3: 类 Linux 进程模型（`task_struct`）与多任务调度
 - [ ] Phase 4: VFS、ELF64 加载、U-Mode 与 Linux 兼容系统调用

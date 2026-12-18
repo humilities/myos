@@ -41,17 +41,17 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-misc gdb-m
 
 ### Phase 0：点火起飞 —— S-Mode 与串口输出（预计 1 周）
 **目标**：让内核在 QEMU `virt` 机器的 S-Mode 下跑起来，通过 UART 打印第一行日志。
-- [ ] 编写 `Makefile` 与链接脚本 `linker.ld`（内核入口地址 `0x80200000`，符合 OpenSBI 约定）。
-- [ ] 编写 `entry.S`：设置初始内核栈、清零 `.bss` 段、保留 OpenSBI 传入的 `hartid (a0)` 和设备树地址 `dtb (a1)` 并跳转到 `kmain`。
-- [ ] 实现 **NS16550A UART** 驱动（MMIO 地址 `0x10000000`）或调用 OpenSBI `ecall` 控制台输出，完成基础 `kprintf`。
-- [ ] 实现 `panic()` 与基础 `string.h` 工具函数（`memcpy`、`memset`、`strlen` 等）。
+- [x] 编写 `Makefile` 与链接脚本 `linker.ld`（内核入口地址 `0x80200000`，符合 OpenSBI 约定）。
+- [x] 编写 `entry.S`：设置初始内核栈、清零 `.bss` 段、保留 OpenSBI 传入的 `hartid (a0)` 和设备树地址 `dtb (a1)` 并跳转到 `kmain`。
+- [x] 实现 **NS16550A UART** 驱动（MMIO 地址 `0x10000000`）或调用 OpenSBI `ecall` 控制台输出，完成基础 `kprintf`。
+- [x] 实现 `panic()` 与基础 `string.h` 工具函数（`memcpy`、`memset`、`strlen` 等）。
 
 ### Phase 1：特权级与中断系统 —— Trap 与时钟（预计 1~2 周）
 **目标**：建立 S-Mode 下的异常捕获、时钟中断和串口交互能力。
-- [ ] 配置 `stvec` 指向汇编 `trap_entry`，保存/恢复通用寄存器（`x1~x31`）及 `sepc`、`sstatus`、`scause`、`stval`。
-- [ ] 区分 **Exception（同步异常）** 与 **Interrupt（异步中断）**，对非法指令、缺页等异常打印详细的寄存器现场。
-- [ ] 通过 OpenSBI SBI Call (`SBI_EXT_TIME`) 配置时钟中断，实现系统 Tick 计数。
-- [ ] 初始化 **PLIC**（Platform-Level Interrupt Controller），开启 UART 接收中断，实现串口字符输入回显。
+- [x] 配置 `stvec` 指向汇编 `trap_entry`，保存/恢复通用寄存器（`x1~x31`）及 `sepc`、`sstatus`、`scause`、`stval`。
+- [x] 区分 **Exception（同步异常）** 与 **Interrupt（异步中断）**，对非法指令、缺页等异常打印详细的寄存器现场。
+- [x] 通过 OpenSBI SBI Call (`SBI_EXT_TIME`) 配置时钟中断，实现系统 Tick 计数。
+- [x] 初始化 **PLIC**（Platform-Level Interrupt Controller），开启 UART 接收中断，实现串口字符输入回显。
 
 ### Phase 2：掌控内存 —— DTB 解析与 Sv39 虚拟内存（预计 2 周）
 **目标**：动态探测物理内存，建立 RISC-V Sv39 三级分页机制。

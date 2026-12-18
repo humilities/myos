@@ -1,0 +1,120 @@
+#include "arch/riscv64/trap.h"
+#include "arch/riscv64/csr.h"
+#include "arch/riscv64/sbi.h"
+#include "drivers/plic.h"
+#include "drivers/uart.h"
+#include "kprintf.h"
+
+extern void trap_vector(void);
+
+static volatile uint64_t g_ticks = 0;
+static uint64_t g_boot_hartid = 0;
+
+static const char *exception_name(uint64_t code) {
+    switch (code) {
+        case EXC_INST_MISALIGNED:  return "Instruction address misaligned";
+        case EXC_INST_ACCESS:      return "Instruction access fault";
+        case EXC_ILLEGAL_INST:     return "Illegal instruction";
+        case EXC_BREAKPOINT:       return "Breakpoint (ebreak)";
+        case EXC_LOAD_MISALIGNED:  return "Load address misaligned";
+        case EXC_LOAD_ACCESS:      return "Load access fault";
+        case EXC_STORE_MISALIGNED: return "Store/AMO address misaligned";
+        case EXC_STORE_ACCESS:     return "Store/AMO access fault";
+        case EXC_ECALL_U:          return "Environment call from U-mode";
+        case EXC_ECALL_S:          return "Environment call from S-mode";
+        case EXC_INST_PAGE_FAULT:  return "Instruction page fault";
+        case EXC_LOAD_PAGE_FAULT:  return "Load page fault";
+        case EXC_STORE_PAGE_FAULT: return "Store/AMO page fault";
+        default:                   return "Unknown exception";
+    }
+}
+
+static void dump_trap_frame(const struct trap_frame *tf) {
+    kprintf("  scause  = 0x%016lx  stval   = 0x%016lx\n", tf->scause, tf->stval);
+    kprintf("  sepc    = 0x%016lx  sstatus = 0x%016lx\n", tf->sepc, tf->sstatus);
+    kprintf("  ra      = 0x%016lx  sp      = 0x%016lx\n", tf->ra, tf->sp);
+    kprintf("  gp      = 0x%016lx  tp      = 0x%016lx\n", tf->gp, tf->tp);
+    kprintf("  a0      = 0x%016lx  a1      = 0x%016lx\n", tf->a0, tf->a1);
+    kprintf("  a2      = 0x%016lx  a3      = 0x%016lx\n", tf->a2, tf->a3);
+    kprintf("  a4      = 0x%016lx  a5      = 0x%016lx\n", tf->a4, tf->a5);
+    kprintf("  a6      = 0x%016lx  a7      = 0x%016lx\n", tf->a6, tf->a7);
+    kprintf("  t0      = 0x%016lx  t1      = 0x%016lx\n", tf->t0, tf->t1);
+    kprintf("  s0      = 0x%016lx  s1      = 0x%016lx\n", tf->s0, tf->s1);
+}
+
+static void handle_external_irq(void) {
+    uint32_t irq = plic_claim(g_boot_hartid);
+    if (irq == 0) {
+        return;
+    }
+
+    switch (irq) {
+        case UART0_IRQ:
+            uart_handle_irq();
+            break;
+        default:
+            kprintf("[plic] unhandled external IRQ %u\n", irq);
+            break;
+    }
+
+    plic_complete(g_boot_hartid, irq);
+}
+
+static void handle_timer_irq(void) {
+    g_ticks++;
+    sbi_set_timer(rdtime() + TIMER_INTERVAL);
+}
+
+void trap_init(uint64_t hartid) {
+    g_boot_hartid = hartid;
+    /* Direct mode: lower 2 bits of stvec are 00 (trap_vector is 4-byte aligned) */
+    csr_write(stvec, (uintptr_t)trap_vector);
+}
+
+void timer_init(void) {
+    g_ticks = 0;
+    sbi_set_timer(rdtime() + TIMER_INTERVAL);
+    csr_set(sie, SIE_STIE);
+}
+
+uint64_t timer_get_ticks(void) {
+    return g_ticks;
+}
+
+void trap_handler(struct trap_frame *tf) {
+    uint64_t is_irq = tf->scause & SCAUSE_INTERRUPT_MASK;
+    uint64_t code   = tf->scause & SCAUSE_CODE_MASK;
+
+    if (is_irq) {
+        switch (code) {
+            case IRQ_S_TIMER:
+                handle_timer_irq();
+                break;
+            case IRQ_S_EXT:
+                handle_external_irq();
+                break;
+            case IRQ_S_SOFT:
+                csr_clear(sip, SIE_SSIE);
+                break;
+            default:
+                kprintf("[trap] unexpected interrupt: cause=%lu\n", code);
+                break;
+        }
+        return;
+    }
+
+    /* Handle breakpoint gracefully so we can verify exception recovery */
+    if (code == EXC_BREAKPOINT) {
+        uint16_t inst_low = *(const uint16_t *)(uintptr_t)tf->sepc;
+        uint64_t inst_len = ((inst_low & 0x3U) == 0x3U) ? 4ULL : 2ULL;
+        kprintf("[trap] caught %s at sepc=0x%016lx (len=%lu), resuming...\n",
+                exception_name(code), tf->sepc, inst_len);
+        tf->sepc += inst_len;
+        return;
+    }
+
+    kprintf("\n[trap] UNHANDLED EXCEPTION: %s (code=%lu)\n",
+            exception_name(code), code);
+    dump_trap_frame(tf);
+    panic("Fatal S-Mode exception");
+}
