@@ -1,4 +1,6 @@
 #include "drivers/uart.h"
+#include "lib/spinlock.h"
+#include "proc/task.h"
 
 /* NS16550A register offsets */
 #define UART_RBR 0x00U /* Receiver Buffer Register (RO, DLAB=0) */
@@ -25,6 +27,8 @@
 static volatile uint8_t g_rx_buf[UART_RX_BUF_SIZE];
 static volatile uint32_t g_rx_head = 0;
 static volatile uint32_t g_rx_tail = 0;
+static struct spinlock g_uart_rx_lock = SPINLOCK_INIT("uart_rx");
+static int g_uart_rx_chan;
 
 static inline volatile uint8_t *uart_reg(uint32_t offset) {
     return (volatile uint8_t *)(UART0_BASE + offset);
@@ -81,25 +85,50 @@ int uart_getc_nonblock(void) {
 }
 
 void uart_handle_irq(void) {
+    bool got_any = false;
+    spin_lock(&g_uart_rx_lock);
     int ch;
     while ((ch = uart_getc_nonblock()) >= 0) {
         uint32_t next = (g_rx_head + 1U) % UART_RX_BUF_SIZE;
         if (next != g_rx_tail) {
             g_rx_buf[g_rx_head] = (uint8_t)ch;
             g_rx_head = next;
+            got_any = true;
         }
+    }
+    spin_unlock(&g_uart_rx_lock);
+
+    if (got_any && sched_is_running()) {
+        task_wakeup(&g_uart_rx_chan);
     }
 }
 
 bool uart_has_rx(void) {
-    return g_rx_head != g_rx_tail;
+    spin_lock(&g_uart_rx_lock);
+    bool has = (g_rx_head != g_rx_tail);
+    spin_unlock(&g_uart_rx_lock);
+    return has;
 }
 
 int uart_rx_pop(void) {
+    spin_lock(&g_uart_rx_lock);
     if (g_rx_head == g_rx_tail) {
+        spin_unlock(&g_uart_rx_lock);
         return -1;
     }
     uint8_t ch = g_rx_buf[g_rx_tail];
     g_rx_tail = (g_rx_tail + 1U) % UART_RX_BUF_SIZE;
+    spin_unlock(&g_uart_rx_lock);
+    return (int)ch;
+}
+
+int uart_getc_blocking(void) {
+    spin_lock(&g_uart_rx_lock);
+    while (g_rx_head == g_rx_tail) {
+        task_sleep(&g_uart_rx_chan, &g_uart_rx_lock);
+    }
+    uint8_t ch = g_rx_buf[g_rx_tail];
+    g_rx_tail = (g_rx_tail + 1U) % UART_RX_BUF_SIZE;
+    spin_unlock(&g_uart_rx_lock);
     return (int)ch;
 }

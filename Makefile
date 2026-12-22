@@ -35,7 +35,8 @@ LDFLAGS := -T linker.ld -nostdlib
 
 ASM_SRCS := \
 	src/boot/entry.S \
-	src/arch/riscv64/trap_entry.S
+	src/arch/riscv64/trap_entry.S \
+	src/arch/riscv64/switch.S
 
 C_SRCS := \
 	src/kernel/kmain.c \
@@ -48,7 +49,9 @@ C_SRCS := \
 	src/mm/vmm.c \
 	src/mm/kmalloc.c \
 	src/lib/string.c \
-	src/lib/kprintf.c
+	src/lib/spinlock.c \
+	src/lib/kprintf.c \
+	src/proc/sched.c
 
 OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \

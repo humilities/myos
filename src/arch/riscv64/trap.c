@@ -4,6 +4,7 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "kprintf.h"
+#include "proc/task.h"
 
 extern void trap_vector(void);
 
@@ -63,6 +64,9 @@ static void handle_external_irq(void) {
 static void handle_timer_irq(void) {
     g_ticks++;
     sbi_set_timer(rdtime() + TIMER_INTERVAL);
+    if (sched_on_tick()) {
+        sched_yield();
+    }
 }
 
 void trap_init(uint64_t hartid) {

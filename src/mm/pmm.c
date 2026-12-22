@@ -1,8 +1,11 @@
 #include "mm/pmm.h"
 #include "kprintf.h"
+#include "lib/spinlock.h"
 #include "string.h"
 
 extern char _kernel_end[];
+
+static struct spinlock g_pmm_lock = SPINLOCK_INIT("pmm");
 
 static uint8_t *g_bitmap = NULL;
 static uint64_t g_ram_base = 0;
@@ -99,7 +102,13 @@ void pmm_init(const struct boot_mem_info *info) {
 }
 
 void *pmm_alloc_pages(size_t count) {
-    if (count == 0 || count > g_free_pages) {
+    if (count == 0) {
+        return NULL;
+    }
+
+    spin_lock(&g_pmm_lock);
+    if (count > g_free_pages) {
+        spin_unlock(&g_pmm_lock);
         return NULL;
     }
 
@@ -119,6 +128,7 @@ void *pmm_alloc_pages(size_t count) {
                 }
                 g_free_pages -= count;
                 uintptr_t pa = g_ram_base + (run_start << PAGE_SHIFT);
+                spin_unlock(&g_pmm_lock);
                 memset((void *)pa, 0, count * PAGE_SIZE);
                 return (void *)pa;
             }
@@ -127,6 +137,7 @@ void *pmm_alloc_pages(size_t count) {
         }
     }
 
+    spin_unlock(&g_pmm_lock);
     return NULL;
 }
 
@@ -140,6 +151,7 @@ void pmm_free_pages(void *pa, size_t count) {
     }
 
     uintptr_t addr = (uintptr_t)pa;
+    spin_lock(&g_pmm_lock);
     if ((addr & (PAGE_SIZE - 1UL)) != 0) {
         panic("PMM: unaligned free address %p", pa);
     }
@@ -160,6 +172,7 @@ void pmm_free_pages(void *pa, size_t count) {
         bitmap_clear(idx);
         g_free_pages++;
     }
+    spin_unlock(&g_pmm_lock);
 }
 
 void pmm_free_page(void *pa) {
@@ -170,9 +183,11 @@ void pmm_get_stats(struct pmm_stats *out) {
     if (!out) {
         return;
     }
+    spin_lock(&g_pmm_lock);
     out->ram_base = g_ram_base;
     out->ram_size = g_ram_size;
     out->total_pages = g_total_pages;
     out->free_pages = g_free_pages;
     out->used_pages = g_total_pages - g_free_pages;
+    spin_unlock(&g_pmm_lock);
 }

@@ -63,10 +63,10 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ### Phase 3：动起来 —— 类 Linux 进程模型与调度（预计 2~3 周）
 **目标**：实现多任务并发调度，为后续 `fork` / `execve` 打好基础。
-- [ ] 设计 `struct task_struct`（PID、进程状态、内核栈、页表根 `satp`、上下文 `context`、父子进程关系）。
-- [ ] 汇编实现 `switch_to(prev, next)`，保存/恢复被调用者保存寄存器（`ra`、`sp`、`s0~s11`）。
-- [ ] 实现基于时钟中断的抢占式 **时间片轮转（Round-Robin）调度器**。
-- [ ] 实现基础同步原语：自旋锁（`spinlock`）与关中断保护，支持进程睡眠与唤醒（`sleep` / `wakeup`）。
+- [x] 设计 `struct task_struct`（PID、进程状态、内核栈、页表根 `satp`、上下文 `context`、父子进程关系）。
+- [x] 汇编实现 `switch_to(prev, next)`，保存/恢复被调用者保存寄存器（`ra`、`sp`、`s0~s11`）。
+- [x] 实现基于时钟中断的抢占式 **时间片轮转（Round-Robin）调度器**。
+- [x] 实现基础同步原语：自旋锁（`spinlock`）与关中断保护，支持进程睡眠与唤醒（`sleep` / `wakeup`）。
 
 ### Phase 4：类 Linux 核心 —— VFS、U-Mode 与 POSIX 系统调用（预计 3~4 周）
 **目标**：在 U-Mode 运行独立编译的 ELF64 用户态程序，打通核心 POSIX 系统调用。

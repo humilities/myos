@@ -14,5 +14,6 @@ int uart_getc_nonblock(void);
 void uart_handle_irq(void);
 bool uart_has_rx(void);
 int uart_rx_pop(void);
+int uart_getc_blocking(void);
 
 #endif /* MYOS_DRIVERS_UART_H */

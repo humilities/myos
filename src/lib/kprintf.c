@@ -1,6 +1,10 @@
 #include "kprintf.h"
 #include "arch/riscv64/csr.h"
 #include "drivers/uart.h"
+#include "lib/spinlock.h"
+
+static struct spinlock g_kprintf_lock = SPINLOCK_INIT("kprintf");
+static volatile bool g_panicking = false;
 
 static void put_char(char c, int *count) {
     if (c == '\n') {
@@ -148,23 +152,38 @@ static int vkprintf(const char *fmt, va_list ap) {
 }
 
 void kputs(const char *s) {
+    bool use_lock = !g_panicking;
+    if (use_lock) {
+        spin_lock(&g_kprintf_lock);
+    }
     while (*s) {
         put_char(*s++, NULL);
     }
     put_char('\n', NULL);
+    if (use_lock) {
+        spin_unlock(&g_kprintf_lock);
+    }
 }
 
 int kprintf(const char *fmt, ...) {
+    bool use_lock = !g_panicking;
+    if (use_lock) {
+        spin_lock(&g_kprintf_lock);
+    }
     va_list ap;
     va_start(ap, fmt);
     int n = vkprintf(fmt, ap);
     va_end(ap);
+    if (use_lock) {
+        spin_unlock(&g_kprintf_lock);
+    }
     return n;
 }
 
 void panic(const char *fmt, ...) {
-    /* Disable supervisor interrupts immediately */
+    /* Disable supervisor interrupts immediately and bypass kprintf lock */
     csr_clear(sstatus, SSTATUS_SIE);
+    g_panicking = true;
 
     kprintf("\n================ KERNEL PANIC ================\n");
     va_list ap;

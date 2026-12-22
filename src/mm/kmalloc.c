@@ -1,5 +1,6 @@
 #include "mm/kmalloc.h"
 #include "kprintf.h"
+#include "lib/spinlock.h"
 #include "mm/pmm.h"
 #include "string.h"
 
@@ -20,6 +21,7 @@ static struct heap_block *g_head = NULL;
 static struct heap_block *g_tail = NULL;
 static size_t g_alloc_count = 0;
 static size_t g_free_count = 0;
+static struct spinlock g_heap_lock = SPINLOCK_INIT("heap");
 
 static inline bool blocks_adjacent(const struct heap_block *a, const struct heap_block *b) {
     return ((const uint8_t *)a + sizeof(struct heap_block) + a->size) == (const uint8_t *)b;
@@ -94,7 +96,7 @@ void kmalloc_init(void) {
     }
 }
 
-void *kmalloc(size_t size) {
+static void *kmalloc_locked(size_t size) {
     if (size == 0) {
         return NULL;
     }
@@ -125,51 +127,7 @@ void *kmalloc(size_t size) {
     return (void *)((uint8_t *)blk + sizeof(struct heap_block));
 }
 
-void *kcalloc(size_t nmemb, size_t size) {
-    if (nmemb == 0 || size == 0) {
-        return NULL;
-    }
-    if (nmemb > (~(size_t)0) / size) {
-        return NULL;
-    }
-    size_t total = nmemb * size;
-    void *ptr = kmalloc(total);
-    if (ptr) {
-        memset(ptr, 0, total);
-    }
-    return ptr;
-}
-
-void *krealloc(void *ptr, size_t new_size) {
-    if (!ptr) {
-        return kmalloc(new_size);
-    }
-    if (new_size == 0) {
-        kfree(ptr);
-        return NULL;
-    }
-
-    struct heap_block *blk = (struct heap_block *)((uint8_t *)ptr - sizeof(struct heap_block));
-    if (blk->magic != HEAP_MAGIC || blk->is_free) {
-        panic("krealloc: invalid pointer %p", ptr);
-    }
-
-    size_t aligned = ALIGN16(new_size);
-    if (aligned <= blk->size) {
-        split_block(blk, aligned);
-        return ptr;
-    }
-
-    void *new_ptr = kmalloc(new_size);
-    if (!new_ptr) {
-        return NULL;
-    }
-    memcpy(new_ptr, ptr, blk->size);
-    kfree(ptr);
-    return new_ptr;
-}
-
-void kfree(void *ptr) {
+static void kfree_locked(void *ptr) {
     if (!ptr) {
         return;
     }
@@ -212,10 +170,75 @@ void kfree(void *ptr) {
     }
 }
 
+void *kmalloc(size_t size) {
+    spin_lock(&g_heap_lock);
+    void *ptr = kmalloc_locked(size);
+    spin_unlock(&g_heap_lock);
+    return ptr;
+}
+
+void *kcalloc(size_t nmemb, size_t size) {
+    if (nmemb == 0 || size == 0) {
+        return NULL;
+    }
+    if (nmemb > (~(size_t)0) / size) {
+        return NULL;
+    }
+    size_t total = nmemb * size;
+    void *ptr = kmalloc(total);
+    if (ptr) {
+        memset(ptr, 0, total);
+    }
+    return ptr;
+}
+
+void *krealloc(void *ptr, size_t new_size) {
+    if (!ptr) {
+        return kmalloc(new_size);
+    }
+    if (new_size == 0) {
+        kfree(ptr);
+        return NULL;
+    }
+
+    spin_lock(&g_heap_lock);
+    struct heap_block *blk = (struct heap_block *)((uint8_t *)ptr - sizeof(struct heap_block));
+    if (blk->magic != HEAP_MAGIC || blk->is_free) {
+        panic("krealloc: invalid pointer %p", ptr);
+    }
+
+    size_t aligned = ALIGN16(new_size);
+    if (aligned <= blk->size) {
+        split_block(blk, aligned);
+        spin_unlock(&g_heap_lock);
+        return ptr;
+    }
+
+    void *new_ptr = kmalloc_locked(new_size);
+    if (!new_ptr) {
+        spin_unlock(&g_heap_lock);
+        return NULL;
+    }
+    memcpy(new_ptr, ptr, blk->size);
+    kfree_locked(ptr);
+    spin_unlock(&g_heap_lock);
+    return new_ptr;
+}
+
+void kfree(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    spin_lock(&g_heap_lock);
+    kfree_locked(ptr);
+    spin_unlock(&g_heap_lock);
+}
+
 void kmalloc_get_stats(struct kmalloc_stats *out) {
     if (!out) {
         return;
     }
+    spin_lock(&g_heap_lock);
     memset(out, 0, sizeof(*out));
     out->alloc_count = g_alloc_count;
     out->free_count = g_free_count;
@@ -231,4 +254,5 @@ void kmalloc_get_stats(struct kmalloc_stats *out) {
         }
         blk = blk->next;
     }
+    spin_unlock(&g_heap_lock);
 }

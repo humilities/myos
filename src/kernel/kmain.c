@@ -4,10 +4,12 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "kprintf.h"
+#include "lib/spinlock.h"
 #include "mm/dtb.h"
 #include "mm/kmalloc.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "proc/task.h"
 #include "string.h"
 #include "types.h"
 
@@ -34,7 +36,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-2: Boot, Trap, DTB, PMM, Sv39, Heap    \n");
+    kprintf("   Phase 0-3: Boot, Trap, Sv39, Heap, Scheduler   \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -167,13 +169,136 @@ static void mm_self_test(void) {
     kprintf("[test] mm self-test passed!\n");
 }
 
+struct rr_test_ctx {
+    struct spinlock lock;
+    volatile uint64_t stop_tick;
+    volatile uint64_t shared_sum;
+    volatile uint64_t a_iters;
+    volatile uint64_t b_iters;
+};
+
+struct sleep_test_ctx {
+    struct spinlock lock;
+    int chan;
+    volatile int ready;
+};
+
+static void rr_worker_a(void *arg) {
+    struct rr_test_ctx *ctx = (struct rr_test_ctx *)arg;
+    while (timer_get_ticks() < ctx->stop_tick) {
+        spin_lock(&ctx->lock);
+        ctx->shared_sum++;
+        ctx->a_iters++;
+        spin_unlock(&ctx->lock);
+    }
+    task_exit(0);
+}
+
+static void rr_worker_b(void *arg) {
+    struct rr_test_ctx *ctx = (struct rr_test_ctx *)arg;
+    while (timer_get_ticks() < ctx->stop_tick) {
+        spin_lock(&ctx->lock);
+        ctx->shared_sum++;
+        ctx->b_iters++;
+        spin_unlock(&ctx->lock);
+    }
+    task_exit(0);
+}
+
+static void sleeper_worker(void *arg) {
+    struct sleep_test_ctx *ctx = (struct sleep_test_ctx *)arg;
+    spin_lock(&ctx->lock);
+    while (!ctx->ready) {
+        task_sleep(&ctx->chan, &ctx->lock);
+    }
+    spin_unlock(&ctx->lock);
+    task_exit(42);
+}
+
+static void demo_bg_thread(void *arg) {
+    UNUSED(arg);
+    task_sleep_ticks(10);
+    task_exit(0);
+}
+
+static void sched_self_test(void) {
+    struct pmm_stats p_before, p_after;
+    struct kmalloc_stats k_before, k_after;
+
+    kprintf("[test] running sched self-test...\n");
+    pmm_get_stats(&p_before);
+    kmalloc_get_stats(&k_before);
+
+    /* 1. Preemptive Round-Robin + Spinlock mutual exclusion */
+    struct rr_test_ctx rr;
+    memset(&rr, 0, sizeof(rr));
+    spin_init(&rr.lock, "rr_test");
+    rr.stop_tick = timer_get_ticks() + 4ULL;
+
+    int pid_a = kthread_create("worker_a", rr_worker_a, &rr);
+    int pid_b = kthread_create("worker_b", rr_worker_b, &rr);
+    if (pid_a < 0 || pid_b < 0) {
+        panic("schedtest: failed to create worker threads");
+    }
+
+    int code_a = -1;
+    int code_b = -1;
+    int wa = task_wait(pid_a, &code_a);
+    int wb = task_wait(pid_b, &code_b);
+    if (wa != pid_a || wb != pid_b || code_a != 0 || code_b != 0) {
+        panic("schedtest: wait failed (wa=%d/%d wb=%d/%d)", wa, code_a, wb, code_b);
+    }
+    if (rr.a_iters == 0 || rr.b_iters == 0 || (rr.a_iters + rr.b_iters) != rr.shared_sum) {
+        panic("schedtest: preemption/lock failed (a=%lu b=%lu sum=%lu)",
+              rr.a_iters, rr.b_iters, rr.shared_sum);
+    }
+
+    /* 2. Sleep/wakeup + timer sleep + exit code reaping */
+    struct sleep_test_ctx sl;
+    memset(&sl, 0, sizeof(sl));
+    spin_init(&sl.lock, "sleep_test");
+
+    int pid_s = kthread_create("sleeper", sleeper_worker, &sl);
+    if (pid_s < 0) {
+        panic("schedtest: failed to create sleeper thread");
+    }
+    task_sleep_ticks(1);
+
+    spin_lock(&sl.lock);
+    sl.ready = 1;
+    spin_unlock(&sl.lock);
+    task_wakeup(&sl.chan);
+
+    int code_s = -1;
+    int ws = task_wait(pid_s, &code_s);
+    if (ws != pid_s || code_s != 42) {
+        panic("schedtest: sleeper wait failed (ws=%d code=%d)", ws, code_s);
+    }
+
+    pmm_get_stats(&p_after);
+    kmalloc_get_stats(&k_after);
+    if (p_after.free_pages != p_before.free_pages) {
+        panic("schedtest: PMM leak (%lu -> %lu)", p_before.free_pages, p_after.free_pages);
+    }
+    if (k_after.used_bytes != k_before.used_bytes) {
+        panic("schedtest: heap leak (%lu -> %lu)",
+              (uint64_t)k_before.used_bytes, (uint64_t)k_after.used_bytes);
+    }
+
+    kprintf("[test] sched self-test passed! (a=%lu b=%lu sum=%lu sleeper_exit=%d)\n",
+            rr.a_iters, rr.b_iters, rr.shared_sum, code_s);
+}
+
 static void print_help(void) {
     kprintf("Available debug commands:\n");
     kprintf("  help      - Show this help message\n");
     kprintf("  ticks     - Show timer tick count and uptime\n");
     kprintf("  regs      - Inspect S-Mode CSR registers\n");
     kprintf("  mem       - Show DTB, PMM, Sv39, and heap status\n");
+    kprintf("  ps        - List tasks and scheduler statistics\n");
+    kprintf("  spawn     - Spawn a background sleeping demo thread\n");
     kprintf("  mmtest    - Run PMM / Sv39 / kmalloc self-test\n");
+    kprintf("  schedtest - Run preemption / spinlock / sleep self-test\n");
     kprintf("  ebreak    - Trigger a recoverable ebreak exception\n");
     kprintf("  fault     - Trigger an Sv39 load page fault\n");
     kprintf("  panic     - Trigger a test kernel panic\n");
@@ -197,8 +322,19 @@ static void run_command(const char *cmd) {
         kprintf("time    = %lu\n", rdtime());
     } else if (strcmp(cmd, "mem") == 0) {
         print_mem_status();
+    } else if (strcmp(cmd, "ps") == 0) {
+        sched_print_tasks();
+    } else if (strcmp(cmd, "spawn") == 0) {
+        int pid = kthread_create("demo_bg", demo_bg_thread, NULL);
+        if (pid < 0) {
+            kprintf("Failed to spawn demo_bg\n");
+        } else {
+            kprintf("Spawned demo_bg (pid=%d, sleeps 1s)\n", pid);
+        }
     } else if (strcmp(cmd, "mmtest") == 0) {
         mm_self_test();
+    } else if (strcmp(cmd, "schedtest") == 0) {
+        sched_self_test();
     } else if (strcmp(cmd, "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
@@ -224,15 +360,7 @@ static void debug_console_loop(void) {
     kprintf("myos> ");
 
     for (;;) {
-        int ch = uart_rx_pop();
-        if (ch < 0) {
-            csr_clear(sstatus, SSTATUS_SIE);
-            if (!uart_has_rx()) {
-                __asm__ volatile("wfi");
-            }
-            csr_set(sstatus, SSTATUS_SIE);
-            continue;
-        }
+        int ch = uart_getc_blocking();
 
         if (ch == '\r' || ch == '\n') {
             kprintf("\n");
@@ -252,6 +380,20 @@ static void debug_console_loop(void) {
             }
         }
     }
+}
+
+static void kconsole_thread(void *arg) {
+    UNUSED(arg);
+
+    /* Boot self-tests run in thread context with scheduler active */
+    kprintf("[test] triggering ebreak self-test...\n");
+    __asm__ volatile("ebreak");
+    kprintf("[test] ebreak self-test passed!\n");
+
+    mm_self_test();
+    sched_self_test();
+
+    debug_console_loop();
 }
 
 void kmain(uint64_t hartid, uintptr_t dtb_addr) {
@@ -300,12 +442,13 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("[init] S-Mode interrupts enabled (sstatus=0x%016lx, sie=0x%016lx)\n",
             csr_read(sstatus), csr_read(sie));
 
-    /* Boot self-tests */
-    kprintf("[test] triggering ebreak self-test...\n");
-    __asm__ volatile("ebreak");
-    kprintf("[test] ebreak self-test passed!\n");
+    /* Phase 3: Task scheduler and console kernel thread */
+    sched_init();
+    int kcon_pid = kthread_create("kconsole", kconsole_thread, NULL);
+    if (kcon_pid < 0) {
+        panic("kmain: failed to create kconsole thread");
+    }
+    kprintf("[init] scheduler started (idle=0, kconsole=%d)\n", kcon_pid);
 
-    mm_self_test();
-
-    debug_console_loop();
+    sched_idle_loop();
 }
