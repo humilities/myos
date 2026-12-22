@@ -1,6 +1,6 @@
 # MyOS
 
-一个从零开始构建的实验性 **RISC-V (`riscv64`)** 类 Linux / POSIX 风格操作系统，用于深入理解操作系统内核设计、RISC-V 特权级架构与系统编程。
+一个从零开始构建的 **RISC-V (`riscv64`)** 现代类 Linux / POSIX 操作系统——坚持 **SOTA 内核工程** 与 **终端优先 / 无头极致体验**（无 GUI，专注内核硬实力、TTY、`vi`/`ash`、多核 SMP、Ext2 存储与网络协议栈）。
 
 ## 快速开始（Linux / WSL2）
 
@@ -8,7 +8,7 @@
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-multiarch
+sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-multiarch e2fsprogs curl
 ```
 
 编译并启动内核：
@@ -33,4 +33,8 @@ make run
 - [x] Phase 3: 类 Linux 进程模型（`task_struct`）、`switch_to` 抢占式调度、自旋锁与睡眠/唤醒
 - [x] Phase 4: VFS、USTAR `initramfs`、`/dev` & `/proc`、ELF64 加载、U-Mode 与 Linux 兼容系统调用
 - [x] Phase 5: 管道/信号、可写 `tmpfs`、VirtIO-Blk + Ext2 `/disk` 持久化存储、交互式 Unix Shell (`/bin/sh`)
-- [x] Phase 6 (SOTA Linux ABI): PMM 引用计数、CoW `fork()`、按需增长用户栈、RV64D 硬件 FPU 上下文切换、static-PIE (`ET_DYN`) + `auxv`、完整 Linux RISC-V64 系统调用层并原生运行 **Alpine BusyBox 1.38.0 (musl)**
+- [x] Phase 6 (SOTA Linux ABI): PMM 引用计数、CoW `fork()`、按需增长 1 MiB 用户栈、`mprotect`、惰性 RV64D FPU 切换、static-PIE (`ET_DYN`) + `auxv`、35+ 系统调用并原生运行 **Alpine BusyBox 1.38.0 (musl)**
+- [ ] Phase 7: 现代 Linux TTY 子系统（Line Discipline、`termios`、阻塞 `ppoll`/`select`、ANSI 转义、`vi`/`ash` 历史补全、`less` 与彩色 TUI 仪表盘）
+- [ ] Phase 8: 多核 SMP（`-smp 4` + OpenSBI HSM、`tp` Per-CPU、核间中断 IPI 与远程 TLB Shootdown、`/proc/cpuinfo`）
+- [ ] Phase 9: 完整 Ext2 嵌套目录与增删改、LRU Block Cache（`e2fsck -fn` 零错误）与动态 `/proc/<pid>/*` 支撑 BusyBox `ps`/`top`
+- [ ] Phase 10: VirtIO-Net MMIO v2 网卡、轻量级 TCP/IP 协议栈与 POSIX Socket，打通终端 `ping` / DNS / `nc` / `wget`
