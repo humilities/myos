@@ -1,0 +1,77 @@
+#ifndef MYOS_FS_VFS_H
+#define MYOS_FS_VFS_H
+
+#include "types.h"
+
+#define VFS_NAME_MAX 64
+#define VFS_PATH_MAX 256
+
+/* Linux open flags */
+#define O_RDONLY 0x0U
+#define O_WRONLY 0x1U
+#define O_RDWR   0x2U
+#define AT_FDCWD (-100)
+
+/* Linux dirent64 d_type values */
+#define DT_UNKNOWN 0U
+#define DT_CHR     2U
+#define DT_DIR     4U
+#define DT_REG     8U
+
+enum vnode_type {
+    VNODE_FILE    = 1,
+    VNODE_DIR     = 2,
+    VNODE_CHARDEV = 3,
+};
+
+struct vnode;
+
+struct vnode_ops {
+    ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t count);
+    ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t count);
+};
+
+struct vnode {
+    uint64_t ino;
+    char name[VFS_NAME_MAX];
+    enum vnode_type type;
+    size_t size;
+    const struct vnode_ops *ops;
+    void *priv;
+
+    struct vnode *parent;
+    struct vnode *first_child;
+    struct vnode *next_sibling;
+};
+
+struct file {
+    struct vnode *vnode;
+    size_t offset;
+    uint32_t flags;
+    int refcount;
+};
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+
+void vfs_init(void);
+struct vnode *vfs_lookup(const char *path);
+struct vnode *vfs_mkdir_p(const char *path);
+struct vnode *vfs_add_file(const char *path, enum vnode_type type,
+                           const struct vnode_ops *ops, void *priv, size_t size);
+
+struct file *vfs_open(const char *path, uint32_t flags);
+void vfs_close(struct file *f);
+struct file *vfs_file_dup(struct file *f);
+ssize_t vfs_read(struct file *f, void *buf, size_t count);
+ssize_t vfs_write(struct file *f, const void *buf, size_t count);
+ssize_t vfs_getdents64(struct file *f, void *buf, size_t count);
+
+void initramfs_init(void);
+
+#endif /* MYOS_FS_VFS_H */

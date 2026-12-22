@@ -31,5 +31,5 @@ make run
 - [x] Phase 1: Trap 异常/中断机制、OpenSBI 时钟、PLIC 与 UART 中断交互控制台
 - [x] Phase 2: 设备树（DTB）解析、PMM、Sv39 三级页表与 `kmalloc` 内核堆
 - [x] Phase 3: 类 Linux 进程模型（`task_struct`）、`switch_to` 抢占式调度、自旋锁与睡眠/唤醒
-- [ ] Phase 4: VFS、ELF64 加载、U-Mode 与 Linux 兼容系统调用
+- [x] Phase 4: VFS、USTAR `initramfs`、`/dev` & `/proc`、ELF64 加载、U-Mode 与 Linux 兼容系统调用
 - [ ] Phase 5: Shell、VirtIO 磁盘驱动与 musl libc / BusyBox 适配

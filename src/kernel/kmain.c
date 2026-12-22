@@ -3,6 +3,7 @@
 #include "arch/riscv64/trap.h"
 #include "drivers/plic.h"
 #include "drivers/uart.h"
+#include "fs/vfs.h"
 #include "kprintf.h"
 #include "lib/spinlock.h"
 #include "mm/dtb.h"
@@ -24,7 +25,7 @@ extern char _bss_start[];
 extern char _bss_end[];
 extern char _kernel_end[];
 
-#define CMD_BUF_SIZE   64U
+#define CMD_BUF_SIZE   128U
 #define VMM_TEST_VA    0xFFFFFFD000001000UL
 #define VMM_TEST_MAGIC 0xDEADBEEFCAFEBABEULL
 #define FAULT_TEST_VA  0xFFFFFFDF00000000UL
@@ -36,7 +37,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-3: Boot, Trap, Sv39, Heap, Scheduler   \n");
+    kprintf("   Phase 0-4: Boot, Sv39, Sched, VFS, U-Mode, Sys \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -289,66 +290,155 @@ static void sched_self_test(void) {
             rr.a_iters, rr.b_iters, rr.shared_sum, code_s);
 }
 
+static void user_self_test(void) {
+    struct pmm_stats p_before, p_after;
+    kprintf("[test] running user self-test (/bin/forktest)...\n");
+    pmm_get_stats(&p_before);
+
+    char *argv[] = { "/bin/forktest", NULL };
+    int pid = user_spawn("/bin/forktest", 1, argv);
+    if (pid < 0) {
+        panic("usertest: failed to spawn /bin/forktest");
+    }
+
+    int code = -1;
+    int wpid = task_wait(pid, &code);
+    if (wpid != pid || code != 0) {
+        panic("usertest: /bin/forktest failed (wpid=%d code=%d)", wpid, code);
+    }
+
+    pmm_get_stats(&p_after);
+    if (p_after.free_pages != p_before.free_pages) {
+        panic("usertest: PMM page leak (%lu -> %lu)",
+              p_before.free_pages, p_after.free_pages);
+    }
+
+    kprintf("[test] user self-test passed! (zero PMM leaks)\n");
+}
+
+static int split_args(char *line, char *argv[], int max_args) {
+    int argc = 0;
+    char *p = line;
+    while (*p && argc < max_args) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        if (*p) {
+            *p++ = '\0';
+        }
+    }
+    return argc;
+}
+
+static void run_user_cmd(const char *path, int argc, char *const argv[]) {
+    int pid = user_spawn(path, argc, argv);
+    if (pid < 0) {
+        kprintf("Failed to exec '%s'\n", path);
+        return;
+    }
+    int code = 0;
+    task_wait(pid, &code);
+    if (code != 0) {
+        kprintf("[%s exited with status %d]\n", path, code);
+    }
+}
+
 static void print_help(void) {
     kprintf("Available debug commands:\n");
-    kprintf("  help      - Show this help message\n");
-    kprintf("  ticks     - Show timer tick count and uptime\n");
-    kprintf("  regs      - Inspect S-Mode CSR registers\n");
-    kprintf("  mem       - Show DTB, PMM, Sv39, and heap status\n");
-    kprintf("  ps        - List tasks and scheduler statistics\n");
-    kprintf("  spawn     - Spawn a background sleeping demo thread\n");
-    kprintf("  mmtest    - Run PMM / Sv39 / kmalloc self-test\n");
-    kprintf("  schedtest - Run preemption / spinlock / sleep self-test\n");
-    kprintf("  ebreak    - Trigger a recoverable ebreak exception\n");
-    kprintf("  fault     - Trigger an Sv39 load page fault\n");
-    kprintf("  panic     - Trigger a test kernel panic\n");
-    kprintf("  halt      - Shut down via OpenSBI\n");
+    kprintf("  help                - Show this help message\n");
+    kprintf("  ticks               - Show timer tick count and uptime\n");
+    kprintf("  regs                - Inspect S-Mode CSR registers\n");
+    kprintf("  mem                 - Show DTB, PMM, Sv39, and heap status\n");
+    kprintf("  ps                  - List tasks and scheduler statistics\n");
+    kprintf("  spawn               - Spawn a background sleeping demo thread\n");
+    kprintf("  ls [path]           - Run /bin/ls in U-Mode\n");
+    kprintf("  cat <path>          - Run /bin/cat in U-Mode\n");
+    kprintf("  exec <path> [args]  - Run an ELF64 binary in U-Mode\n");
+    kprintf("  mmtest              - Run PMM / Sv39 / kmalloc self-test\n");
+    kprintf("  schedtest           - Run preemption / spinlock / sleep self-test\n");
+    kprintf("  usertest            - Run /bin/forktest (fork/exec/brk/mmap/procfs)\n");
+    kprintf("  ebreak              - Trigger a recoverable ebreak exception\n");
+    kprintf("  fault               - Trigger an Sv39 load page fault\n");
+    kprintf("  panic               - Trigger a test kernel panic\n");
+    kprintf("  halt                - Shut down via OpenSBI\n");
 }
 
 static void run_command(const char *cmd) {
-    if (cmd[0] == '\0') {
+    char buf[CMD_BUF_SIZE];
+    char *argv[16];
+    strncpy(buf, cmd, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    int argc = split_args(buf, argv, 16);
+    if (argc == 0) {
         return;
-    } else if (strcmp(cmd, "help") == 0) {
+    }
+
+    if (strcmp(argv[0], "help") == 0) {
         print_help();
-    } else if (strcmp(cmd, "ticks") == 0) {
+    } else if (strcmp(argv[0], "ticks") == 0) {
         uint64_t ticks = timer_get_ticks();
         kprintf("ticks = %lu (uptime = %lu.%lu s, freq = %lu Hz)\n",
                 ticks, ticks / TIMER_FREQ_HZ, ticks % TIMER_FREQ_HZ, TIMER_FREQ_HZ);
-    } else if (strcmp(cmd, "regs") == 0) {
+    } else if (strcmp(argv[0], "regs") == 0) {
         kprintf("sstatus = 0x%016lx\n", csr_read(sstatus));
         kprintf("sie     = 0x%016lx\n", csr_read(sie));
         kprintf("stvec   = 0x%016lx\n", csr_read(stvec));
         kprintf("satp    = 0x%016lx\n", csr_read(satp));
         kprintf("time    = %lu\n", rdtime());
-    } else if (strcmp(cmd, "mem") == 0) {
+    } else if (strcmp(argv[0], "mem") == 0) {
         print_mem_status();
-    } else if (strcmp(cmd, "ps") == 0) {
+    } else if (strcmp(argv[0], "ps") == 0) {
         sched_print_tasks();
-    } else if (strcmp(cmd, "spawn") == 0) {
+    } else if (strcmp(argv[0], "spawn") == 0) {
         int pid = kthread_create("demo_bg", demo_bg_thread, NULL);
         if (pid < 0) {
             kprintf("Failed to spawn demo_bg\n");
         } else {
             kprintf("Spawned demo_bg (pid=%d, sleeps 1s)\n", pid);
         }
-    } else if (strcmp(cmd, "mmtest") == 0) {
+    } else if (strcmp(argv[0], "ls") == 0) {
+        char *uargv[] = { "/bin/ls", (argc > 1) ? argv[1] : "/", NULL };
+        run_user_cmd("/bin/ls", (argc > 1) ? 2 : 1, uargv);
+    } else if (strcmp(argv[0], "cat") == 0) {
+        if (argc < 2) {
+            kprintf("usage: cat <path>\n");
+        } else {
+            char *uargv[] = { "/bin/cat", argv[1], NULL };
+            run_user_cmd("/bin/cat", 2, uargv);
+        }
+    } else if (strcmp(argv[0], "exec") == 0) {
+        if (argc < 2) {
+            kprintf("usage: exec <path> [args...]\n");
+        } else {
+            run_user_cmd(argv[1], argc - 1, &argv[1]);
+        }
+    } else if (strcmp(argv[0], "mmtest") == 0) {
         mm_self_test();
-    } else if (strcmp(cmd, "schedtest") == 0) {
+    } else if (strcmp(argv[0], "schedtest") == 0) {
         sched_self_test();
-    } else if (strcmp(cmd, "ebreak") == 0) {
+    } else if (strcmp(argv[0], "usertest") == 0) {
+        user_self_test();
+    } else if (strcmp(argv[0], "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
-    } else if (strcmp(cmd, "fault") == 0) {
+    } else if (strcmp(argv[0], "fault") == 0) {
         kprintf("[test] reading unmapped address 0x%016lx...\n", FAULT_TEST_VA);
         volatile uint64_t val = *(volatile uint64_t *)FAULT_TEST_VA;
         UNUSED(val);
-    } else if (strcmp(cmd, "panic") == 0) {
+    } else if (strcmp(argv[0], "panic") == 0) {
         panic("Manual panic triggered from debug console");
-    } else if (strcmp(cmd, "halt") == 0 || strcmp(cmd, "poweroff") == 0) {
+    } else if (strcmp(argv[0], "halt") == 0 || strcmp(argv[0], "poweroff") == 0) {
         kprintf("Shutting down via OpenSBI...\n");
         sbi_shutdown();
     } else {
-        kprintf("Unknown command: '%s' (type 'help')\n", cmd);
+        kprintf("Unknown command: '%s' (type 'help')\n", argv[0]);
     }
 }
 
@@ -392,6 +482,7 @@ static void kconsole_thread(void *arg) {
 
     mm_self_test();
     sched_self_test();
+    user_self_test();
 
     debug_console_loop();
 }
@@ -426,6 +517,10 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
     struct kmalloc_stats kstats;
     kmalloc_get_stats(&kstats);
     kprintf("[init] kernel heap ready (%lu bytes available)\n", (uint64_t)kstats.free_bytes);
+
+    /* Phase 4: VFS, /dev, /proc, and embedded USTAR initramfs */
+    vfs_init();
+    initramfs_init();
 
     /* Phase 1: PLIC external IRQ and SBI timer IRQ */
     plic_init();

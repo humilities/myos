@@ -55,5 +55,6 @@ void trap_init(uint64_t hartid);
 void timer_init(void);
 uint64_t timer_get_ticks(void);
 void trap_handler(struct trap_frame *tf);
+void trap_return_from(struct trap_frame *tf) __attribute__((noreturn));
 
 #endif /* MYOS_ARCH_RISCV64_TRAP_H */

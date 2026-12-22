@@ -4,6 +4,7 @@
 #include "drivers/uart.h"
 #include "kprintf.h"
 #include "mm/pmm.h"
+#include "string.h"
 
 extern char _kernel_start[];
 extern char _text_start[];
@@ -22,7 +23,12 @@ static inline bool va_is_canonical(uintptr_t va) {
     return (top == 0ULL) || (top == 0x3FFFFFFULL);
 }
 
-static pte_t *walk(pagetable_t pt, uintptr_t va, bool alloc) {
+/* Kernel MMIO L1 entries shared inside L2[0] (PLIC 0x0C000000..0x0C3FFFFF, UART0 0x10000000) */
+static inline bool is_shared_l1_idx(int l2_idx, int l1_idx) {
+    return (l2_idx == 0) && (l1_idx == 0x60 || l1_idx == 0x61 || l1_idx == 0x80);
+}
+
+pte_t *vmm_walk(pagetable_t pt, uintptr_t va, bool alloc) {
     if (!va_is_canonical(va)) {
         panic("VMM: non-canonical Sv39 address 0x%016lx", (uint64_t)va);
     }
@@ -63,6 +69,14 @@ pagetable_t vmm_kernel_pagetable(void) {
     return g_kernel_pgtbl;
 }
 
+uint64_t vmm_make_satp(pagetable_t pt) {
+    return SATP_MODE_SV39 | ((uintptr_t)pt >> PAGE_SHIFT);
+}
+
+uint64_t vmm_kernel_satp(void) {
+    return vmm_make_satp(g_kernel_pgtbl);
+}
+
 void vmm_map_page(pagetable_t pt, uintptr_t va, uintptr_t pa, uint64_t flags) {
     if (!pt) {
         panic("VMM: null page table");
@@ -72,7 +86,7 @@ void vmm_map_page(pagetable_t pt, uintptr_t va, uintptr_t pa, uint64_t flags) {
               (uint64_t)va, (uint64_t)pa);
     }
 
-    pte_t *pte = walk(pt, va, true);
+    pte_t *pte = vmm_walk(pt, va, true);
     /* Pre-set A (and D when writable) for cores without hardware A/D updates */
     uint64_t ad_flags = PTE_A | ((flags & PTE_W) ? PTE_D : 0UL);
     *pte = PA2PTE(pa) | flags | ad_flags | PTE_V;
@@ -96,7 +110,7 @@ void vmm_unmap_page(pagetable_t pt, uintptr_t va) {
     if (!pt) {
         return;
     }
-    pte_t *pte = walk(pt, PAGE_ALIGN_DOWN(va), false);
+    pte_t *pte = vmm_walk(pt, PAGE_ALIGN_DOWN(va), false);
     if (!pte || (*pte & PTE_V) == 0) {
         return;
     }
@@ -122,6 +136,202 @@ uintptr_t vmm_translate(pagetable_t pt, uintptr_t va) {
     }
 
     return 0;
+}
+
+pagetable_t vmm_create_user_pagetable(void) {
+    pagetable_t pt = (pagetable_t)pmm_alloc_page();
+    if (!pt) {
+        return NULL;
+    }
+
+    /* Share kernel identity map, high-half direct map, and everything >= 2 GiB */
+    for (int i = 2; i < 512; i++) {
+        pt[i] = g_kernel_pgtbl[i];
+    }
+
+    /* Allocate a fresh L1 table for L2[0] and share only the 3 MMIO L1 entries */
+    pagetable_t user_l1 = (pagetable_t)pmm_alloc_page();
+    if (!user_l1) {
+        pmm_free_page(pt);
+        return NULL;
+    }
+    pagetable_t kern_l1 = (pagetable_t)PTE2PA(g_kernel_pgtbl[0]);
+    user_l1[0x60] = kern_l1[0x60]; /* PLIC 0x0C000000..0x0C1FFFFF */
+    user_l1[0x61] = kern_l1[0x61]; /* PLIC 0x0C200000..0x0C3FFFFF */
+    user_l1[0x80] = kern_l1[0x80]; /* UART0 0x10000000..0x101FFFFF */
+    pt[0] = PA2PTE(user_l1) | PTE_V;
+
+    return pt;
+}
+
+pagetable_t vmm_clone_user_pagetable(pagetable_t src) {
+    if (!src) {
+        return NULL;
+    }
+
+    pagetable_t dst = vmm_create_user_pagetable();
+    if (!dst) {
+        return NULL;
+    }
+
+    for (int l2 = 0; l2 < 2; l2++) {
+        if (!(src[l2] & PTE_V)) {
+            continue;
+        }
+        pagetable_t src_l1 = (pagetable_t)PTE2PA(src[l2]);
+        for (int l1 = 0; l1 < 512; l1++) {
+            if (is_shared_l1_idx(l2, l1)) {
+                continue;
+            }
+            if (!(src_l1[l1] & PTE_V)) {
+                continue;
+            }
+            pagetable_t src_l0 = (pagetable_t)PTE2PA(src_l1[l1]);
+            for (int l0 = 0; l0 < 512; l0++) {
+                pte_t pte = src_l0[l0];
+                if ((pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) {
+                    continue;
+                }
+                uintptr_t va = ((uintptr_t)l2 << 30) | ((uintptr_t)l1 << 21) | ((uintptr_t)l0 << 12);
+                uintptr_t src_pa = (uintptr_t)PTE2PA(pte);
+                uint64_t flags = pte & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D);
+
+                void *new_pa = pmm_alloc_page();
+                if (!new_pa) {
+                    vmm_destroy_user_pagetable(dst);
+                    return NULL;
+                }
+                memcpy(new_pa, (const void *)src_pa, PAGE_SIZE);
+                vmm_map_page(dst, va, (uintptr_t)new_pa, flags);
+            }
+        }
+    }
+
+    return dst;
+}
+
+void vmm_destroy_user_pagetable(pagetable_t pt) {
+    if (!pt || pt == g_kernel_pgtbl) {
+        return;
+    }
+
+    for (int l2 = 0; l2 < 2; l2++) {
+        if (!(pt[l2] & PTE_V)) {
+            continue;
+        }
+        pagetable_t l1_tbl = (pagetable_t)PTE2PA(pt[l2]);
+        for (int l1 = 0; l1 < 512; l1++) {
+            if (is_shared_l1_idx(l2, l1)) {
+                continue;
+            }
+            if (!(l1_tbl[l1] & PTE_V)) {
+                continue;
+            }
+            pagetable_t l0_tbl = (pagetable_t)PTE2PA(l1_tbl[l1]);
+            for (int l0 = 0; l0 < 512; l0++) {
+                pte_t pte = l0_tbl[l0];
+                if ((pte & (PTE_V | PTE_U)) == (PTE_V | PTE_U)) {
+                    pmm_free_page((void *)PTE2PA(pte));
+                }
+            }
+            pmm_free_page(l0_tbl);
+        }
+        pmm_free_page(l1_tbl);
+    }
+
+    pmm_free_page(pt);
+}
+
+uintptr_t vmm_translate_user(pagetable_t pt, uintptr_t uva, bool need_write) {
+    if (!pt || !va_is_canonical(uva) || uva > USER_ADDR_MAX) {
+        return 0;
+    }
+
+    pte_t *pte = vmm_walk(pt, uva, false);
+    if (!pte) {
+        return 0;
+    }
+    uint64_t val = *pte;
+    if ((val & (PTE_V | PTE_U | PTE_R)) != (PTE_V | PTE_U | PTE_R)) {
+        return 0;
+    }
+    if (need_write && !(val & PTE_W)) {
+        return 0;
+    }
+    return (uintptr_t)(PTE2PA(val) | (uva & (PAGE_SIZE - 1UL)));
+}
+
+int copy_from_user(pagetable_t pt, void *kdst, uintptr_t usrc, size_t len) {
+    uint8_t *dst = (uint8_t *)kdst;
+    size_t done = 0;
+
+    while (done < len) {
+        uintptr_t uva = usrc + done;
+        if (uva < usrc || uva > USER_ADDR_MAX) {
+            return -1;
+        }
+        uintptr_t pa = vmm_translate_user(pt, uva, false);
+        if (!pa) {
+            return -1;
+        }
+        size_t chunk = PAGE_SIZE - (uva & (PAGE_SIZE - 1UL));
+        if (chunk > len - done) {
+            chunk = len - done;
+        }
+        memcpy(dst + done, (const void *)pa, chunk);
+        done += chunk;
+    }
+
+    return 0;
+}
+
+int copy_to_user(pagetable_t pt, uintptr_t udst, const void *ksrc, size_t len) {
+    const uint8_t *src = (const uint8_t *)ksrc;
+    size_t done = 0;
+
+    while (done < len) {
+        uintptr_t uva = udst + done;
+        if (uva < udst || uva > USER_ADDR_MAX) {
+            return -1;
+        }
+        uintptr_t pa = vmm_translate_user(pt, uva, true);
+        if (!pa) {
+            return -1;
+        }
+        size_t chunk = PAGE_SIZE - (uva & (PAGE_SIZE - 1UL));
+        if (chunk > len - done) {
+            chunk = len - done;
+        }
+        memcpy((void *)pa, src + done, chunk);
+        done += chunk;
+    }
+
+    return 0;
+}
+
+int copy_str_from_user(pagetable_t pt, char *kdst, uintptr_t usrc, size_t max_len) {
+    if (!kdst || max_len == 0) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < max_len; i++) {
+        uintptr_t uva = usrc + i;
+        if (uva < usrc || uva > USER_ADDR_MAX) {
+            return -1;
+        }
+        uintptr_t pa = vmm_translate_user(pt, uva, false);
+        if (!pa) {
+            return -1;
+        }
+        char c = *(const char *)pa;
+        kdst[i] = c;
+        if (c == '\0') {
+            return 0;
+        }
+    }
+
+    kdst[max_len - 1] = '\0';
+    return -1;
 }
 
 void vmm_init(const struct boot_mem_info *info) {
@@ -170,6 +380,6 @@ void vmm_init(const struct boot_mem_info *info) {
 
     /* 4. Activate Sv39 paging */
     vmm_flush_tlb_all();
-    csr_write(satp, SATP_MODE_SV39 | ((uintptr_t)g_kernel_pgtbl >> PAGE_SHIFT));
+    csr_write(satp, vmm_make_satp(g_kernel_pgtbl));
     vmm_flush_tlb_all();
 }

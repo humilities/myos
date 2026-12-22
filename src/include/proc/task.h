@@ -1,11 +1,15 @@
 #ifndef MYOS_PROC_TASK_H
 #define MYOS_PROC_TASK_H
 
+#include "arch/riscv64/trap.h"
+#include "fs/vfs.h"
 #include "lib/spinlock.h"
 #include "mm/pmm.h"
+#include "mm/vmm.h"
 #include "types.h"
 
 #define MAX_TASKS          64
+#define MAX_FDS            16
 #define TASK_NAME_LEN      32
 #define TASK_KSTACK_PAGES  2UL
 #define TASK_KSTACK_SIZE   (TASK_KSTACK_PAGES * PAGE_SIZE)
@@ -49,7 +53,14 @@ struct task_struct {
     void *kstack;
     size_t kstack_size;
     uint64_t satp;
+    pagetable_t user_pgtbl;
+    struct trap_frame *trap_frame;
     struct task_context context;
+
+    uintptr_t brk_start;
+    uintptr_t brk_cur;
+    uintptr_t mmap_next;
+    struct file *fds[MAX_FDS];
 
     uint32_t time_slice;
     uint64_t total_ticks;
@@ -71,8 +82,15 @@ bool sched_is_running(void);
 struct task_struct *task_current(void);
 
 int kthread_create(const char *name, kthread_fn_t fn, void *arg);
+int user_spawn(const char *path, int argc, char *const argv[]);
+int task_fork(struct trap_frame *parent_tf);
+int task_execve(struct trap_frame *tf, const char *path, int argc, char *const argv[]);
 void task_exit(int code) __attribute__((noreturn));
 int task_wait(int target_pid, int *exit_code);
+
+int task_fd_alloc(struct task_struct *t, struct file *f);
+struct file *task_fd_get(struct task_struct *t, int fd);
+int task_fd_close(struct task_struct *t, int fd);
 
 void sched_yield(void);
 bool sched_on_tick(void);

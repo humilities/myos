@@ -70,10 +70,10 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ### Phase 4：类 Linux 核心 —— VFS、U-Mode 与 POSIX 系统调用（预计 3~4 周）
 **目标**：在 U-Mode 运行独立编译的 ELF64 用户态程序，打通核心 POSIX 系统调用。
-- [ ] 实现 **VFS**（虚拟文件系统）核心抽象：`superblock`、`inode`、`dentry`、`file` 及文件描述符表（`fd_table`，默认打开 `0/1/2` 指向 `/dev/console`）。
-- [ ] 实现只读内存文件系统（基于 TAR/CPIO 格式的 `initramfs`）或简易 `tmpfs`，搭建 `/bin`、`/dev`、`/proc` 目录雏形。
-- [ ] 实现 **ELF64 (RISC-V)** 加载器，将程序段映射至用户空间，设置 `sstatus.SPP = 0`（U-Mode）并通过 `sret` 跳转执行。
-- [ ] 对齐 **Linux `riscv64` 系统调用号（`ecall` + `a7`）**，优先实现：
+- [x] 实现 **VFS**（虚拟文件系统）核心抽象：`superblock`、`inode`、`dentry`、`file` 及文件描述符表（`fd_table`，默认打开 `0/1/2` 指向 `/dev/console`）。
+- [x] 实现只读内存文件系统（基于 TAR/CPIO 格式的 `initramfs`）或简易 `tmpfs`，搭建 `/bin`、`/dev`、`/proc` 目录雏形。
+- [x] 实现 **ELF64 (RISC-V)** 加载器，将程序段映射至用户空间，设置 `sstatus.SPP = 0`（U-Mode）并通过 `sret` 跳转执行。
+- [x] 对齐 **Linux `riscv64` 系统调用号（`ecall` + `a7`）**，优先实现：
   - 文件与 I/O：`sys_read (63)`、`sys_write (64)`、`sys_openat (56)`、`sys_close (57)`、`sys_getdents64 (61)`
   - 进程控制：`sys_exit (93)`、`sys_getpid (172)`、`sys_clone (220)`（实现 `fork`）、`sys_execve (221)`、`sys_wait4 (260)`
   - 内存管理：`sys_brk (214)`、`sys_mmap (222)`

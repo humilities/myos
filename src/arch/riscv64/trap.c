@@ -4,6 +4,7 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "kprintf.h"
+#include "proc/syscall.h"
 #include "proc/task.h"
 
 extern void trap_vector(void);
@@ -71,6 +72,8 @@ static void handle_timer_irq(void) {
 
 void trap_init(uint64_t hartid) {
     g_boot_hartid = hartid;
+    /* Invariant: sscratch == 0 while executing in S-Mode */
+    csr_write(sscratch, 0);
     /* Direct mode: lower 2 bits of stvec are 00 (trap_vector is 4-byte aligned) */
     csr_write(stvec, (uintptr_t)trap_vector);
 }
@@ -107,14 +110,33 @@ void trap_handler(struct trap_frame *tf) {
         return;
     }
 
+    /* System call from U-Mode */
+    if (code == EXC_ECALL_U) {
+        tf->sepc += 4ULL;
+        /* Allow timer/UART interrupts during blocking syscalls */
+        csr_set(sstatus, SSTATUS_SIE);
+        syscall_dispatch(tf);
+        csr_clear(sstatus, SSTATUS_SIE);
+        return;
+    }
+
     /* Handle breakpoint gracefully so we can verify exception recovery */
-    if (code == EXC_BREAKPOINT) {
+    if (code == EXC_BREAKPOINT && (tf->sstatus & SSTATUS_SPP) != 0) {
         uint16_t inst_low = *(const uint16_t *)(uintptr_t)tf->sepc;
         uint64_t inst_len = ((inst_low & 0x3U) == 0x3U) ? 4ULL : 2ULL;
         kprintf("[trap] caught %s at sepc=0x%016lx (len=%lu), resuming...\n",
                 exception_name(code), tf->sepc, inst_len);
         tf->sepc += inst_len;
         return;
+    }
+
+    /* Terminate offending U-Mode process instead of panicking the kernel */
+    if ((tf->sstatus & SSTATUS_SPP) == 0) {
+        struct task_struct *cur = task_current();
+        kprintf("[user-fault] pid=%d (%s): %s (code=%lu) sepc=0x%016lx stval=0x%016lx\n",
+                cur ? cur->pid : -1, cur ? cur->name : "?",
+                exception_name(code), code, tf->sepc, tf->stval);
+        task_exit(-11);
     }
 
     kprintf("\n[trap] UNHANDLED EXCEPTION: %s (code=%lu)\n",

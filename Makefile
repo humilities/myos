@@ -17,26 +17,31 @@ OBJCOPY := $(CROSS_PREFIX)objcopy
 OBJDUMP := $(CROSS_PREFIX)objdump
 QEMU    := qemu-system-riscv64
 
-BUILD_DIR := build
-KERNEL_ELF := $(BUILD_DIR)/myos.elf
-KERNEL_BIN := $(BUILD_DIR)/myos.bin
+BUILD_DIR     := build
+ROOTFS_DIR    := $(BUILD_DIR)/rootfs
+INITRAMFS_TAR := $(BUILD_DIR)/initramfs.tar
+KERNEL_ELF    := $(BUILD_DIR)/myos.elf
+KERNEL_BIN    := $(BUILD_DIR)/myos.bin
 
-CFLAGS := -Wall -Wextra -Werror \
-          -std=gnu11 \
-          -ffreestanding -fno-builtin -fno-stack-protector \
-          -fno-pie -fno-pic \
-          -mcmodel=medany \
-          -march=rv64gc -mabi=lp64 \
-          -O2 -g \
-          -Isrc/include
+COMMON_FLAGS := -Wall -Wextra -Werror \
+                -std=gnu11 \
+                -ffreestanding -fno-builtin -fno-stack-protector \
+                -fno-pie -fno-pic \
+                -mcmodel=medany \
+                -march=rv64gc -mabi=lp64 \
+                -O2 -g
 
-ASFLAGS := -mcmodel=medany -march=rv64gc -mabi=lp64 -g -Isrc/include
-LDFLAGS := -T linker.ld -nostdlib
+CFLAGS     := $(COMMON_FLAGS) -Isrc/include
+USER_FLAGS := $(COMMON_FLAGS) -Iuser
+ASFLAGS    := -mcmodel=medany -march=rv64gc -mabi=lp64 -g -Isrc/include
+LDFLAGS    := -T linker.ld -nostdlib
+USER_LD    := -T user/user.ld -nostdlib
 
 ASM_SRCS := \
 	src/boot/entry.S \
 	src/arch/riscv64/trap_entry.S \
-	src/arch/riscv64/switch.S
+	src/arch/riscv64/switch.S \
+	src/fs/initramfs_blob.S
 
 C_SRCS := \
 	src/kernel/kmain.c \
@@ -51,11 +56,18 @@ C_SRCS := \
 	src/lib/string.c \
 	src/lib/spinlock.c \
 	src/lib/kprintf.c \
-	src/proc/sched.c
+	src/fs/vfs.c \
+	src/fs/initramfs.c \
+	src/proc/elf.c \
+	src/proc/sched.c \
+	src/proc/syscall.c
 
 OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
+
+USER_PROGS := hello ls cat forktest
+USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
 
 QEMU_FLAGS := -machine virt \
               -bios default \
@@ -67,6 +79,34 @@ QEMU_FLAGS := -machine virt \
 .PHONY: all run debug disasm clean
 
 all: $(KERNEL_ELF) $(KERNEL_BIN)
+
+# ---------- User-space programs & USTAR initramfs ----------
+
+$(BUILD_DIR)/user/crt0.o: user/crt0.S
+	@mkdir -p $(dir $@)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/user/%.o: user/%.c user/ulib.h
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_FLAGS) -c $< -o $@
+
+$(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/user/crt0.o $(BUILD_DIR)/user/ulib.o $(BUILD_DIR)/user/%.o user/user.ld
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LD) -o $@ $(BUILD_DIR)/user/crt0.o $(BUILD_DIR)/user/ulib.o $(BUILD_DIR)/user/$*.o
+
+$(ROOTFS_DIR)/etc/motd: user/etc/motd
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(INITRAMFS_TAR): $(USER_BINS) $(ROOTFS_DIR)/etc/motd
+	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/dev $(ROOTFS_DIR)/etc $(ROOTFS_DIR)/proc
+	tar --format=ustar -cf $@ -C $(ROOTFS_DIR) .
+
+# ---------- Kernel ----------
+
+$(BUILD_DIR)/fs/initramfs_blob.o: src/fs/initramfs_blob.S $(INITRAMFS_TAR)
+	@mkdir -p $(dir $@)
+	$(CC) $(ASFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/%.S
 	@mkdir -p $(dir $@)
