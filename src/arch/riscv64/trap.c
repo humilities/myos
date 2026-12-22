@@ -4,6 +4,7 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "kprintf.h"
+#include "mm/vmm.h"
 #include "proc/syscall.h"
 #include "proc/task.h"
 
@@ -91,6 +92,11 @@ uint64_t timer_get_ticks(void) {
 void trap_handler(struct trap_frame *tf) {
     uint64_t is_irq = tf->scause & SCAUSE_INTERRUPT_MASK;
     uint64_t code   = tf->scause & SCAUSE_CODE_MASK;
+    bool from_user  = (tf->sstatus & SSTATUS_SPP) == 0;
+
+    if (from_user && task_current()) {
+        task_current()->trap_frame = tf;
+    }
 
     if (is_irq) {
         switch (code) {
@@ -132,6 +138,16 @@ void trap_handler(struct trap_frame *tf) {
                 exception_name(code), tf->sepc, inst_len);
         tf->sepc += inst_len;
         return;
+    }
+
+    /* Resolve CoW and demand-paged stack faults from U-Mode */
+    if (from_user && (code == EXC_LOAD_PAGE_FAULT || code == EXC_STORE_PAGE_FAULT)) {
+        struct task_struct *cur = task_current();
+        if (cur && cur->user_pgtbl &&
+            vmm_handle_user_page_fault(cur->user_pgtbl, tf->stval,
+                                       code == EXC_STORE_PAGE_FAULT) == 0) {
+            return;
+        }
     }
 
     /* Terminate offending U-Mode process instead of panicking the kernel */

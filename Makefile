@@ -42,6 +42,7 @@ ASM_SRCS := \
 	src/boot/entry.S \
 	src/arch/riscv64/trap_entry.S \
 	src/arch/riscv64/switch.S \
+	src/arch/riscv64/fpu.S \
 	src/fs/initramfs_blob.S
 
 C_SRCS := \
@@ -72,6 +73,10 @@ OBJS := \
 
 USER_PROGS := hello ls cat forktest echo wc grep sh phase5test
 USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
+BUSYBOX_CACHE := .cache/busybox
+BUSYBOX_APK_NAME := busybox-static-1.38.0-r13.apk
+BUSYBOX_URL_PRIMARY := https://mirrors.tuna.tsinghua.edu.cn/alpine/latest-stable/main/riscv64/$(BUSYBOX_APK_NAME)
+BUSYBOX_URL_FALLBACK := https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/riscv64/$(BUSYBOX_APK_NAME)
 
 QEMU_FLAGS := -machine virt \
               -bios default \
@@ -105,7 +110,20 @@ $(ROOTFS_DIR)/etc/motd: user/etc/motd
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(INITRAMFS_TAR): $(USER_BINS) $(ROOTFS_DIR)/etc/motd
+$(BUSYBOX_CACHE):
+	@mkdir -p .cache
+	@echo "[fetch] downloading Alpine riscv64 $(BUSYBOX_APK_NAME)..."
+	(curl -fsSL --max-time 60 $(BUSYBOX_URL_PRIMARY) -o .cache/$(BUSYBOX_APK_NAME) || \
+	 curl -fsSL --max-time 60 $(BUSYBOX_URL_FALLBACK) -o .cache/$(BUSYBOX_APK_NAME))
+	tar -xzf .cache/$(BUSYBOX_APK_NAME) -O bin/busybox.static > $@
+	chmod 755 $@
+
+$(ROOTFS_DIR)/bin/busybox: $(BUSYBOX_CACHE)
+	@mkdir -p $(dir $@)
+	cp $< $@
+	chmod 755 $@
+
+$(INITRAMFS_TAR): $(USER_BINS) $(ROOTFS_DIR)/bin/busybox $(ROOTFS_DIR)/etc/motd
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/dev $(ROOTFS_DIR)/etc $(ROOTFS_DIR)/proc $(ROOTFS_DIR)/tmp
 	tar --format=ustar -cf $@ -C $(ROOTFS_DIR) .
 

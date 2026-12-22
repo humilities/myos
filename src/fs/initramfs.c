@@ -159,4 +159,31 @@ void initramfs_init(void) {
     kprintf("[init] initramfs mounted: %lu files, %lu dirs (%lu bytes)\n",
             (uint64_t)file_count, (uint64_t)dir_count,
             (uint64_t)(end - _initramfs_start));
+
+    /* Register BusyBox applet aliases in /bin without overriding custom tools */
+    struct vnode *bb = vfs_lookup("/bin/busybox");
+    if (bb) {
+        static const char *const applets[] = {
+            "ash", "uname", "awk", "sed", "hexdump", "head", "tail", "sort",
+            "uniq", "seq", "expr", "stat", "free", "sleep", "env", "true",
+            "false", "vi", "find", "tr", "cut", "md5sum", "sha256sum",
+            "mkdir", "rm", "mv", "cp", "dirname", "basename", "pwd", "id",
+            "whoami", "yes", "test", "[", "printf", "touch", "tee"
+        };
+        size_t alias_cnt = 0;
+        for (size_t i = 0; i < ARRAY_SIZE(applets); i++) {
+            char apath[VFS_PATH_MAX];
+            size_t alen = strlen(applets[i]);
+            if (5 + alen >= sizeof(apath)) {
+                continue;
+            }
+            memcpy(apath, "/bin/", 5);
+            memcpy(apath + 5, applets[i], alen + 1);
+            if (!vfs_lookup(apath)) {
+                vfs_add_file(apath, VNODE_FILE, bb->ops, bb->priv, bb->size);
+                alias_cnt++;
+            }
+        }
+        kprintf("[init] busybox applet aliases registered: %lu\n", (uint64_t)alias_cnt);
+    }
 }

@@ -76,6 +76,9 @@ struct vnode *vfs_add_file(const char *path, enum vnode_type type,
 
 struct file *vfs_open(const char *path, uint32_t flags);
 struct file *vfs_open_at(const char *cwd, const char *path, uint32_t flags);
+int vfs_mkdir_at(const char *cwd, const char *path);
+int vfs_unlink_at(const char *cwd, const char *path, bool is_dir);
+int vfs_rename_at(const char *cwd, const char *oldp, const char *newp);
 void vfs_close(struct file *f);
 struct file *vfs_file_dup(struct file *f);
 ssize_t vfs_read(struct file *f, void *buf, size_t count);

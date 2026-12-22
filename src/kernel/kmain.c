@@ -39,7 +39,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-5: Boot, Sv39, Sched, VFS, Shell, Ext2 \n");
+    kprintf("   Phase 0-6: SOTA RISC-V64 POSIX + BusyBox 1.38  \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -336,6 +336,32 @@ static void phase5_self_test(void) {
     kprintf("[test] phase5 self-test passed!\n");
 }
 
+static void busybox_self_test(void) {
+    kprintf("[test] running busybox self-test (Alpine BusyBox 1.38.0 static-PIE)...\n");
+
+    char *script =
+        "uname -a && "
+        "seq 1 10 | awk '{s+=$1} END {print \"awk_sum=\" s}' && "
+        "echo 'hello myos' | sha256sum && "
+        "mkdir /tmp/bbdir && echo bb_tmp > /tmp/bbdir/f && cat /tmp/bbdir/f && rm /tmp/bbdir/f && "
+        "echo bb_ext2_ok > /disk/bb.txt && cat /disk/bb.txt && "
+        "free";
+
+    char *argv[] = { "/bin/busybox", "ash", "-c", script, NULL };
+    int pid = user_spawn("/bin/busybox", 4, argv);
+    if (pid < 0) {
+        panic("bbtest: failed to spawn /bin/busybox");
+    }
+
+    int code = -1;
+    int wpid = task_wait(pid, &code);
+    if (wpid != pid || code != 0) {
+        panic("bbtest: busybox ash self-test failed (wpid=%d code=%d)", wpid, code);
+    }
+
+    kprintf("[test] busybox self-test passed!\n");
+}
+
 static int split_args(char *line, char *argv[], int max_args) {
     int argc = 0;
     char *p = line;
@@ -379,14 +405,17 @@ static void print_help(void) {
     kprintf("  ps                  - List tasks and scheduler statistics\n");
     kprintf("  spawn               - Spawn a background sleeping demo thread\n");
     kprintf("  sh                  - Launch interactive U-Mode Unix shell (/bin/sh)\n");
+    kprintf("  ash                 - Launch native Alpine BusyBox 1.38.0 ash shell\n");
+    kprintf("  busybox [args]      - Run native BusyBox 1.38.0 applet\n");
     kprintf("  diskinfo            - Show Ext2 /disk status\n");
     kprintf("  ls [path]           - Run /bin/ls in U-Mode\n");
     kprintf("  cat <path>          - Run /bin/cat in U-Mode\n");
     kprintf("  exec <path> [args]  - Run an ELF64 binary in U-Mode\n");
     kprintf("  mmtest              - Run PMM / Sv39 / kmalloc self-test\n");
     kprintf("  schedtest           - Run preemption / spinlock / sleep self-test\n");
-    kprintf("  usertest            - Run /bin/forktest (fork/exec/brk/mmap/procfs)\n");
+    kprintf("  usertest            - Run /bin/forktest (CoW fork/exec/brk/mmap/procfs)\n");
     kprintf("  phase5test          - Run /bin/phase5test (pipe/sig/tmpfs/ext2)\n");
+    kprintf("  bbtest              - Run native BusyBox 1.38.0 ash/awk/sha256sum test\n");
     kprintf("  ebreak              - Trigger a recoverable ebreak exception\n");
     kprintf("  fault               - Trigger an Sv39 load page fault\n");
     kprintf("  panic               - Trigger a test kernel panic\n");
@@ -437,6 +466,20 @@ static void run_command(const char *cmd) {
             task_wait(pid, &code);
             sched_set_fg_pid(-1);
         }
+    } else if (strcmp(argv[0], "ash") == 0) {
+        char *uargv[] = { "/bin/ash", NULL };
+        int pid = user_spawn("/bin/busybox", 1, uargv);
+        if (pid < 0) {
+            kprintf("Failed to launch BusyBox ash\n");
+        } else {
+            sched_set_fg_pid(pid);
+            int code = 0;
+            task_wait(pid, &code);
+            sched_set_fg_pid(-1);
+        }
+    } else if (strcmp(argv[0], "busybox") == 0) {
+        argv[0] = "/bin/busybox";
+        run_user_cmd("/bin/busybox", argc, argv);
     } else if (strcmp(argv[0], "diskinfo") == 0) {
         ext2_print_info();
     } else if (strcmp(argv[0], "ls") == 0) {
@@ -463,6 +506,8 @@ static void run_command(const char *cmd) {
         user_self_test();
     } else if (strcmp(argv[0], "phase5test") == 0) {
         phase5_self_test();
+    } else if (strcmp(argv[0], "bbtest") == 0) {
+        busybox_self_test();
     } else if (strcmp(argv[0], "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
@@ -522,6 +567,7 @@ static void kconsole_thread(void *arg) {
     sched_self_test();
     user_self_test();
     phase5_self_test();
+    busybox_self_test();
 
     debug_console_loop();
 }

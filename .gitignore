@@ -11,8 +11,9 @@ iso_root/
 *.img
 *.hdd
 
-# Third-party / downloaded bootloaders
+# Third-party / downloaded bootloaders & cached binaries
 limine/
+.cache/
 
 # Editor / IDE
 .vscode/

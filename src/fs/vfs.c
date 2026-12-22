@@ -578,6 +578,176 @@ struct file *vfs_open(const char *path, uint32_t flags) {
     return vfs_open_at("/", path, flags);
 }
 
+static bool is_tmpfs_dir(const struct vnode *vn) {
+    return vn && vn->type == VNODE_DIR && vn->ops == &g_tmpfs_dir_ops;
+}
+
+static struct vnode *detach_child_locked(struct vnode *dir, const char *name) {
+    struct vnode *prev = NULL;
+    struct vnode *cur = dir->first_child;
+    while (cur) {
+        if (strcmp(cur->name, name) == 0) {
+            if (prev) {
+                prev->next_sibling = cur->next_sibling;
+            } else {
+                dir->first_child = cur->next_sibling;
+            }
+            cur->next_sibling = NULL;
+            cur->parent = NULL;
+            return cur;
+        }
+        prev = cur;
+        cur = cur->next_sibling;
+    }
+    return NULL;
+}
+
+int vfs_mkdir_at(const char *cwd, const char *path) {
+    char resolved[VFS_PATH_MAX];
+    char parent_path[VFS_PATH_MAX];
+    char leaf[VFS_NAME_MAX];
+
+    if (vfs_resolve_path(cwd, path, resolved, sizeof(resolved)) != 0 ||
+        split_parent_leaf(resolved, parent_path, sizeof(parent_path), leaf, sizeof(leaf)) != 0) {
+        return -22; /* -EINVAL */
+    }
+
+    spin_lock(&g_vfs_lock);
+    struct vnode *parent = lookup_locked(parent_path);
+    if (!parent) {
+        spin_unlock(&g_vfs_lock);
+        return -2; /* -ENOENT */
+    }
+    if (find_child_locked(parent, leaf)) {
+        spin_unlock(&g_vfs_lock);
+        return -17; /* -EEXIST */
+    }
+    if (!is_tmpfs_dir(parent)) {
+        spin_unlock(&g_vfs_lock);
+        return -30; /* -EROFS */
+    }
+    struct vnode *nd = alloc_vnode(leaf, VNODE_DIR, &g_tmpfs_dir_ops, NULL, 0);
+    if (!nd) {
+        spin_unlock(&g_vfs_lock);
+        return -12; /* -ENOMEM */
+    }
+    add_child_locked(parent, nd);
+    spin_unlock(&g_vfs_lock);
+    return 0;
+}
+
+int vfs_unlink_at(const char *cwd, const char *path, bool is_dir) {
+    char resolved[VFS_PATH_MAX];
+    char parent_path[VFS_PATH_MAX];
+    char leaf[VFS_NAME_MAX];
+
+    if (vfs_resolve_path(cwd, path, resolved, sizeof(resolved)) != 0 ||
+        strcmp(resolved, "/") == 0 ||
+        split_parent_leaf(resolved, parent_path, sizeof(parent_path), leaf, sizeof(leaf)) != 0) {
+        return -22; /* -EINVAL */
+    }
+
+    spin_lock(&g_vfs_lock);
+    struct vnode *parent = lookup_locked(parent_path);
+    if (!parent) {
+        spin_unlock(&g_vfs_lock);
+        return -2; /* -ENOENT */
+    }
+    if (!is_tmpfs_dir(parent)) {
+        spin_unlock(&g_vfs_lock);
+        return -30; /* -EROFS */
+    }
+    struct vnode *target = find_child_locked(parent, leaf);
+    if (!target) {
+        spin_unlock(&g_vfs_lock);
+        return -2; /* -ENOENT */
+    }
+    if (is_dir) {
+        if (target->type != VNODE_DIR) {
+            spin_unlock(&g_vfs_lock);
+            return -20; /* -ENOTDIR */
+        }
+        if (target->first_child) {
+            spin_unlock(&g_vfs_lock);
+            return -39; /* -ENOTEMPTY */
+        }
+    } else if (target->type == VNODE_DIR) {
+        spin_unlock(&g_vfs_lock);
+        return -21; /* -EISDIR */
+    }
+
+    detach_child_locked(parent, leaf);
+    spin_unlock(&g_vfs_lock);
+
+    if (target->type == VNODE_FILE && target->ops == &g_tmpfs_file_ops && target->priv) {
+        struct tmpfs_data *td = (struct tmpfs_data *)target->priv;
+        if (td->data) {
+            kfree(td->data);
+        }
+        kfree(td);
+    }
+    kfree(target);
+    return 0;
+}
+
+int vfs_rename_at(const char *cwd, const char *oldp, const char *newp) {
+    char old_res[VFS_PATH_MAX], new_res[VFS_PATH_MAX];
+    char old_par[VFS_PATH_MAX], old_leaf[VFS_NAME_MAX];
+    char new_par[VFS_PATH_MAX], new_leaf[VFS_NAME_MAX];
+
+    if (vfs_resolve_path(cwd, oldp, old_res, sizeof(old_res)) != 0 ||
+        vfs_resolve_path(cwd, newp, new_res, sizeof(new_res)) != 0 ||
+        split_parent_leaf(old_res, old_par, sizeof(old_par), old_leaf, sizeof(old_leaf)) != 0 ||
+        split_parent_leaf(new_res, new_par, sizeof(new_par), new_leaf, sizeof(new_leaf)) != 0) {
+        return -22; /* -EINVAL */
+    }
+    if (strcmp(old_res, new_res) == 0) {
+        return 0;
+    }
+
+    struct vnode *replaced = NULL;
+    spin_lock(&g_vfs_lock);
+    struct vnode *od = lookup_locked(old_par);
+    struct vnode *nd = lookup_locked(new_par);
+    if (!od || !nd) {
+        spin_unlock(&g_vfs_lock);
+        return -2; /* -ENOENT */
+    }
+    if (!is_tmpfs_dir(od) || !is_tmpfs_dir(nd)) {
+        spin_unlock(&g_vfs_lock);
+        return -30; /* -EROFS */
+    }
+    struct vnode *src = find_child_locked(od, old_leaf);
+    if (!src) {
+        spin_unlock(&g_vfs_lock);
+        return -2; /* -ENOENT */
+    }
+    struct vnode *dst = find_child_locked(nd, new_leaf);
+    if (dst) {
+        if (dst->type == VNODE_DIR) {
+            spin_unlock(&g_vfs_lock);
+            return -21; /* -EISDIR */
+        }
+        replaced = detach_child_locked(nd, new_leaf);
+    }
+
+    detach_child_locked(od, old_leaf);
+    strncpy(src->name, new_leaf, VFS_NAME_MAX - 1);
+    src->name[VFS_NAME_MAX - 1] = '\0';
+    add_child_locked(nd, src);
+    spin_unlock(&g_vfs_lock);
+
+    if (replaced) {
+        if (replaced->type == VNODE_FILE && replaced->ops == &g_tmpfs_file_ops && replaced->priv) {
+            struct tmpfs_data *td = (struct tmpfs_data *)replaced->priv;
+            if (td->data) kfree(td->data);
+            kfree(td);
+        }
+        kfree(replaced);
+    }
+    return 0;
+}
+
 struct file *vfs_file_dup(struct file *f) {
     if (!f) {
         return NULL;

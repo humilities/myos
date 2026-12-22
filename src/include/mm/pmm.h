@@ -22,6 +22,8 @@ void *pmm_alloc_page(void);
 void *pmm_alloc_pages(size_t count);
 void pmm_free_page(void *pa);
 void pmm_free_pages(void *pa, size_t count);
+void pmm_page_ref_inc(void *pa);
+uint16_t pmm_page_ref_get(void *pa);
 void pmm_get_stats(struct pmm_stats *out);
 
 #endif /* MYOS_MM_PMM_H */

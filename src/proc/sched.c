@@ -143,6 +143,17 @@ static void schedule_locked(void) {
     bool saved_intena = irq_get_intena();
     g_current = next;
 
+    /* Lazy-dirty RV64D hardware FPU context switch */
+    if (prev->user_pgtbl && prev->trap_frame &&
+        (prev->trap_frame->sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY) {
+        fpu_save(&prev->fpu);
+        prev->fpu_used = true;
+        prev->trap_frame->sstatus = (prev->trap_frame->sstatus & ~SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
+    }
+    if (next->user_pgtbl && next->fpu_used) {
+        fpu_restore(&next->fpu);
+    }
+
     if (next->satp != prev->satp) {
         csr_write(satp, next->satp);
         vmm_flush_tlb_all();
@@ -335,7 +346,8 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
 
     uintptr_t user_sp = 0;
     uintptr_t argv_uptr = 0;
-    if (elf_setup_user_stack(user_pt, argc, argv, &user_sp, &argv_uptr) != 0) {
+    if (elf_setup_user_stack(user_pt, argc, argv, 0, NULL, &res, path,
+                             &user_sp, &argv_uptr) != 0) {
         vmm_destroy_user_pagetable(user_pt);
         return -1;
     }
@@ -354,6 +366,8 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
 
     memset(t, 0, sizeof(*t));
     strncpy(t->name, path_basename(path), TASK_NAME_LEN - 1);
+    strncpy(t->exec_path, path, VFS_PATH_MAX - 1);
+    t->umask = 0022U;
     t->kstack = kstack;
     t->kstack_size = TASK_KSTACK_SIZE;
     t->user_pgtbl = user_pt;
@@ -379,7 +393,7 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
     tf->sp = (uint64_t)user_sp;
     tf->a0 = (uint64_t)argc;
     tf->a1 = (uint64_t)argv_uptr;
-    tf->sstatus = SSTATUS_SPIE; /* SPP=0 (U-Mode), SPIE=1 (enable IRQs on sret) */
+    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
 
     t->trap_frame = tf;
     t->context.ra = (uint64_t)(uintptr_t)user_bootstrap;
@@ -393,13 +407,21 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
         destroy_task_resources(t);
         return -1;
     }
+    t->pgid = pid;
     return pid;
 }
 
-int task_fork(struct trap_frame *parent_tf) {
+int task_fork(struct trap_frame *parent_tf, uintptr_t child_stack) {
     struct task_struct *parent = g_current;
     if (!parent || !parent->user_pgtbl || !parent_tf) {
         return -1;
+    }
+
+    /* Flush parent's dirty FPU registers before copying state to child */
+    if ((parent_tf->sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY) {
+        fpu_save(&parent->fpu);
+        parent->fpu_used = true;
+        parent_tf->sstatus = (parent_tf->sstatus & ~SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
     }
 
     pagetable_t child_pt = vmm_clone_user_pagetable(parent->user_pgtbl);
@@ -421,6 +443,12 @@ int task_fork(struct trap_frame *parent_tf) {
 
     memset(child, 0, sizeof(*child));
     strncpy(child->name, parent->name, TASK_NAME_LEN - 1);
+    strncpy(child->exec_path, parent->exec_path, VFS_PATH_MAX - 1);
+    child->pgid = parent->pgid;
+    child->umask = parent->umask;
+    child->sig_mask = parent->sig_mask;
+    child->fpu = parent->fpu;
+    child->fpu_used = parent->fpu_used;
     child->kstack = kstack;
     child->kstack_size = TASK_KSTACK_SIZE;
     child->user_pgtbl = child_pt;
@@ -443,6 +471,9 @@ int task_fork(struct trap_frame *parent_tf) {
     struct trap_frame *child_tf = (struct trap_frame *)(kstack_top - sizeof(struct trap_frame));
     *child_tf = *parent_tf;
     child_tf->a0 = 0; /* fork() returns 0 in child */
+    if (child_stack != 0) {
+        child_tf->sp = (uint64_t)child_stack;
+    }
     child_tf->sstatus = (parent_tf->sstatus & ~(SSTATUS_SPP | SSTATUS_SIE)) | SSTATUS_SPIE;
 
     child->trap_frame = child_tf;
@@ -460,15 +491,21 @@ int task_fork(struct trap_frame *parent_tf) {
     return pid;
 }
 
-int task_execve(struct trap_frame *tf, const char *path, int argc, char *const argv[]) {
+int task_execve(struct trap_frame *tf, const char *path, int argc, char *const argv[],
+                int envc, char *const envp[]) {
     struct task_struct *cur = g_current;
     if (!cur || !tf || !path) {
         return -1;
     }
 
+    char resolved[VFS_PATH_MAX];
+    if (vfs_resolve_path(cur->cwd, path, resolved, sizeof(resolved)) != 0) {
+        return -1;
+    }
+
     uint8_t *elf_data = NULL;
     size_t elf_size = 0;
-    if (read_vfs_file_all(path, &elf_data, &elf_size) != 0) {
+    if (read_vfs_file_all(resolved, &elf_data, &elf_size) != 0) {
         return -1;
     }
 
@@ -488,7 +525,8 @@ int task_execve(struct trap_frame *tf, const char *path, int argc, char *const a
 
     uintptr_t user_sp = 0;
     uintptr_t argv_uptr = 0;
-    if (elf_setup_user_stack(new_pt, argc, argv, &user_sp, &argv_uptr) != 0) {
+    if (elf_setup_user_stack(new_pt, argc, argv, envc, envp, &res, resolved,
+                             &user_sp, &argv_uptr) != 0) {
         vmm_destroy_user_pagetable(new_pt);
         return -1;
     }
@@ -502,8 +540,12 @@ int task_execve(struct trap_frame *tf, const char *path, int argc, char *const a
     cur->brk_start = res.brk_start;
     cur->brk_cur = res.brk_start;
     cur->mmap_next = USER_MMAP_BASE;
-    strncpy(cur->name, path_basename(path), TASK_NAME_LEN - 1);
+    cur->fpu_used = false;
+    memset(&cur->fpu, 0, sizeof(cur->fpu));
+    strncpy(cur->name, path_basename(resolved), TASK_NAME_LEN - 1);
     cur->name[TASK_NAME_LEN - 1] = '\0';
+    strncpy(cur->exec_path, resolved, VFS_PATH_MAX - 1);
+    cur->exec_path[VFS_PATH_MAX - 1] = '\0';
 
     if (old_pt) {
         vmm_destroy_user_pagetable(old_pt);
@@ -514,7 +556,7 @@ int task_execve(struct trap_frame *tf, const char *path, int argc, char *const a
     tf->sp = (uint64_t)user_sp;
     tf->a0 = (uint64_t)argc;
     tf->a1 = (uint64_t)argv_uptr;
-    tf->sstatus = SSTATUS_SPIE;
+    tf->sstatus = SSTATUS_SPIE | SSTATUS_FS_INITIAL;
     return 0;
 }
 
@@ -550,7 +592,7 @@ void task_exit(int code) {
     panic("task_exit: zombie task resumed");
 }
 
-int task_wait(int target_pid, int *exit_code) {
+int task_wait_flags(int target_pid, int *exit_code, bool nohang) {
     if (!g_sched_ready || !g_current) {
         return -1;
     }
@@ -587,6 +629,10 @@ int task_wait(int target_pid, int *exit_code) {
             spin_unlock(&g_sched_lock);
             return -1;
         }
+        if (nohang) {
+            spin_unlock(&g_sched_lock);
+            return 0;
+        }
 
         g_current->sleep_chan = g_current;
         g_current->wake_tick = 0;
@@ -595,6 +641,22 @@ int task_wait(int target_pid, int *exit_code) {
         g_current->sleep_chan = NULL;
         spin_unlock(&g_sched_lock);
     }
+}
+
+int task_wait(int target_pid, int *exit_code) {
+    return task_wait_flags(target_pid, exit_code, false);
+}
+
+uint16_t sched_task_count(void) {
+    uint16_t n = 0;
+    spin_lock(&g_sched_lock);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (g_tasks[i]) {
+            n++;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+    return n;
 }
 
 void sched_yield(void) {

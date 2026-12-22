@@ -188,26 +188,124 @@ pagetable_t vmm_clone_user_pagetable(pagetable_t src) {
             }
             pagetable_t src_l0 = (pagetable_t)PTE2PA(src_l1[l1]);
             for (int l0 = 0; l0 < 512; l0++) {
-                pte_t pte = src_l0[l0];
+                pte_t *src_pte = &src_l0[l0];
+                pte_t pte = *src_pte;
                 if ((pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) {
                     continue;
                 }
                 uintptr_t va = ((uintptr_t)l2 << 30) | ((uintptr_t)l1 << 21) | ((uintptr_t)l0 << 12);
-                uintptr_t src_pa = (uintptr_t)PTE2PA(pte);
-                uint64_t flags = pte & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D);
+                uintptr_t pa = (uintptr_t)PTE2PA(pte);
+                uint64_t flags = pte & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D | PTE_COW);
 
-                void *new_pa = pmm_alloc_page();
-                if (!new_pa) {
-                    vmm_destroy_user_pagetable(dst);
-                    return NULL;
+                /* Copy-on-Write: share physical page read-only, downgrade writable to CoW */
+                if (flags & PTE_W) {
+                    flags = (flags & ~PTE_W) | PTE_COW;
+                    *src_pte = PA2PTE(pa) | flags | PTE_V;
+                    vmm_flush_tlb_page(va);
                 }
-                memcpy(new_pa, (const void *)src_pa, PAGE_SIZE);
-                vmm_map_page(dst, va, (uintptr_t)new_pa, flags);
+
+                pmm_page_ref_inc((void *)pa);
+                vmm_map_page(dst, va, pa, flags);
             }
         }
     }
 
     return dst;
+}
+
+int vmm_handle_cow_fault(pagetable_t pt, uintptr_t va) {
+    if (!pt || !va_is_canonical(va) || va > USER_ADDR_MAX) {
+        return -1;
+    }
+
+    uintptr_t page_va = PAGE_ALIGN_DOWN(va);
+    pte_t *pte = vmm_walk(pt, page_va, false);
+    if (!pte) {
+        return -1;
+    }
+    pte_t val = *pte;
+    if ((val & (PTE_V | PTE_U | PTE_COW)) != (PTE_V | PTE_U | PTE_COW)) {
+        return -1;
+    }
+
+    uintptr_t old_pa = (uintptr_t)PTE2PA(val);
+    uint64_t base_flags = val & (PTE_R | PTE_X | PTE_U | PTE_G);
+
+    if (pmm_page_ref_get((void *)old_pa) == 1U) {
+        /* Sole owner: promote back to writable in-place */
+        *pte = PA2PTE(old_pa) | base_flags | PTE_W | PTE_A | PTE_D | PTE_V;
+        vmm_flush_tlb_page(page_va);
+        return 0;
+    }
+
+    void *new_pa = pmm_alloc_page();
+    if (!new_pa) {
+        return -1;
+    }
+    memcpy(new_pa, (const void *)old_pa, PAGE_SIZE);
+    *pte = PA2PTE(new_pa) | base_flags | PTE_W | PTE_A | PTE_D | PTE_V;
+    pmm_free_page((void *)old_pa);
+    vmm_flush_tlb_page(page_va);
+    return 0;
+}
+
+int vmm_handle_user_page_fault(pagetable_t pt, uintptr_t va, bool is_store) {
+    if (!pt || !va_is_canonical(va) || va > USER_ADDR_MAX) {
+        return -1;
+    }
+
+    if (is_store && vmm_handle_cow_fault(pt, va) == 0) {
+        return 0;
+    }
+
+    /* Demand-grow user stack down to USER_STACK_TOP - USER_STACK_MAX_SIZE */
+    if (va >= USER_STACK_TOP - USER_STACK_MAX_SIZE && va < USER_STACK_TOP) {
+        uintptr_t page_va = PAGE_ALIGN_DOWN(va);
+        pte_t *pte = vmm_walk(pt, page_va, true);
+        if (pte && (*pte & PTE_V) == 0) {
+            void *page = pmm_alloc_page();
+            if (!page) {
+                return -1;
+            }
+            vmm_map_page(pt, page_va, (uintptr_t)page, PTE_U | PTE_R | PTE_W);
+            vmm_flush_tlb_page(page_va);
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+int vmm_mprotect(pagetable_t pt, uintptr_t addr, size_t len, uint64_t rwx_flags) {
+    if (!pt || len == 0 || (addr & (PAGE_SIZE - 1UL)) != 0 || addr > USER_ADDR_MAX) {
+        return -1;
+    }
+    uintptr_t end = PAGE_ALIGN_UP(addr + len);
+    if (end < addr || end > USER_ADDR_MAX + 1UL) {
+        return -1;
+    }
+
+    for (uintptr_t va = addr; va < end; va += PAGE_SIZE) {
+        pte_t *pte = vmm_walk(pt, va, false);
+        if (!pte || (*pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) {
+            continue;
+        }
+        uint64_t val = *pte;
+        uint64_t keep = val & (PTE_V | PTE_U | PTE_G | PTE_A | PTE_D);
+        uint64_t new_rwx = rwx_flags & (PTE_R | PTE_X);
+
+        if (rwx_flags & PTE_W) {
+            if (val & PTE_COW) {
+                /* Preserve CoW until an actual write triggers a private copy */
+                keep |= PTE_COW;
+            } else {
+                new_rwx |= PTE_W | PTE_D;
+            }
+        }
+        *pte = PA2PTE(PTE2PA(val)) | keep | new_rwx;
+        vmm_flush_tlb_page(va);
+    }
+    return 0;
 }
 
 void vmm_destroy_user_pagetable(pagetable_t pt) {
@@ -296,7 +394,13 @@ int copy_to_user(pagetable_t pt, uintptr_t udst, const void *ksrc, size_t len) {
         }
         uintptr_t pa = vmm_translate_user(pt, uva, true);
         if (!pa) {
-            return -1;
+            if (vmm_handle_user_page_fault(pt, uva, true) != 0) {
+                return -1;
+            }
+            pa = vmm_translate_user(pt, uva, true);
+            if (!pa) {
+                return -1;
+            }
         }
         size_t chunk = PAGE_SIZE - (uva & (PAGE_SIZE - 1UL));
         if (chunk > len - done) {

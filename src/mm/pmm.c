@@ -8,6 +8,7 @@ extern char _kernel_end[];
 static struct spinlock g_pmm_lock = SPINLOCK_INIT("pmm");
 
 static uint8_t *g_bitmap = NULL;
+static uint16_t *g_refcnt = NULL;
 static uint64_t g_ram_base = 0;
 static uint64_t g_ram_size = 0;
 static uint64_t g_ram_end = 0;
@@ -81,15 +82,22 @@ void pmm_init(const struct boot_mem_info *info) {
     uintptr_t bitmap_phys = PAGE_ALIGN_UP((uintptr_t)_kernel_end);
     size_t bitmap_bytes = (size_t)((g_total_pages + 7ULL) >> 3);
     size_t bitmap_pages = PAGE_ALIGN_UP(bitmap_bytes) >> PAGE_SHIFT;
-    g_usable_start = bitmap_phys + bitmap_pages * PAGE_SIZE;
+
+    uintptr_t refcnt_phys = bitmap_phys + bitmap_pages * PAGE_SIZE;
+    size_t refcnt_bytes = (size_t)(g_total_pages * sizeof(uint16_t));
+    size_t refcnt_pages = PAGE_ALIGN_UP(refcnt_bytes) >> PAGE_SHIFT;
+
+    g_usable_start = refcnt_phys + refcnt_pages * PAGE_SIZE;
 
     if (g_usable_start >= g_ram_end) {
-        panic("PMM: not enough RAM for frame bitmap");
+        panic("PMM: not enough RAM for frame bitmap and refcnt table");
     }
 
     g_bitmap = (uint8_t *)bitmap_phys;
-    /* Initially mark all physical frames as used/reserved */
+    g_refcnt = (uint16_t *)refcnt_phys;
+    /* Initially mark all physical frames as used/reserved with zero refcounts */
     memset(g_bitmap, 0xFF, bitmap_pages * PAGE_SIZE);
+    memset(g_refcnt, 0, refcnt_pages * PAGE_SIZE);
 
     /* Release memory after kernel + bitmap */
     mark_range_free(g_usable_start, g_ram_end);
@@ -125,6 +133,7 @@ void *pmm_alloc_pages(size_t count) {
             if (run_len == count) {
                 for (size_t i = 0; i < count; i++) {
                     bitmap_set(run_start + i);
+                    g_refcnt[run_start + i] = 1U;
                 }
                 g_free_pages -= count;
                 uintptr_t pa = g_ram_base + (run_start << PAGE_SHIFT);
@@ -166,17 +175,53 @@ void pmm_free_pages(void *pa, size_t count) {
     uint64_t start_idx = (addr - g_ram_base) >> PAGE_SHIFT;
     for (size_t i = 0; i < count; i++) {
         uint64_t idx = start_idx + i;
-        if (!bitmap_test(idx)) {
+        if (!bitmap_test(idx) || g_refcnt[idx] == 0U) {
             panic("PMM: double free at %p (page +%lu)", pa, (uint64_t)i);
         }
-        bitmap_clear(idx);
-        g_free_pages++;
+        g_refcnt[idx]--;
+        if (g_refcnt[idx] == 0U) {
+            bitmap_clear(idx);
+            g_free_pages++;
+        }
     }
     spin_unlock(&g_pmm_lock);
 }
 
 void pmm_free_page(void *pa) {
     pmm_free_pages(pa, 1);
+}
+
+void pmm_page_ref_inc(void *pa) {
+    if (!pa) {
+        panic("PMM: ref_inc on NULL");
+    }
+    uintptr_t addr = (uintptr_t)pa;
+    spin_lock(&g_pmm_lock);
+    if ((addr & (PAGE_SIZE - 1UL)) != 0 || addr < g_usable_start || addr >= g_ram_end) {
+        panic("PMM: invalid ref_inc address %p", pa);
+    }
+    uint64_t idx = (addr - g_ram_base) >> PAGE_SHIFT;
+    if (!bitmap_test(idx) || g_refcnt[idx] == 0U || g_refcnt[idx] == 0xFFFFU) {
+        panic("PMM: bad ref_inc state at %p (cnt=%u)", pa, g_refcnt[idx]);
+    }
+    g_refcnt[idx]++;
+    spin_unlock(&g_pmm_lock);
+}
+
+uint16_t pmm_page_ref_get(void *pa) {
+    if (!pa) {
+        return 0U;
+    }
+    uintptr_t addr = (uintptr_t)pa;
+    spin_lock(&g_pmm_lock);
+    if ((addr & (PAGE_SIZE - 1UL)) != 0 || addr < g_usable_start || addr >= g_ram_end) {
+        spin_unlock(&g_pmm_lock);
+        return 0U;
+    }
+    uint64_t idx = (addr - g_ram_base) >> PAGE_SHIFT;
+    uint16_t cnt = g_refcnt[idx];
+    spin_unlock(&g_pmm_lock);
+    return cnt;
 }
 
 void pmm_get_stats(struct pmm_stats *out) {

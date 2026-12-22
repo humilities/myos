@@ -8,9 +8,14 @@
 #define SATP_MODE_SV39 (8UL << 60)
 
 /* sstatus bits */
-#define SSTATUS_SIE  (1UL << 1)  /* Supervisor Interrupt Enable */
-#define SSTATUS_SPIE (1UL << 5)  /* Previous SIE */
-#define SSTATUS_SPP  (1UL << 8)  /* Previous Privilege (0=U, 1=S) */
+#define SSTATUS_SIE        (1UL << 1)  /* Supervisor Interrupt Enable */
+#define SSTATUS_SPIE       (1UL << 5)  /* Previous SIE */
+#define SSTATUS_SPP        (1UL << 8)  /* Previous Privilege (0=U, 1=S) */
+#define SSTATUS_FS_MASK    (3UL << 13) /* Floating-point Unit Status */
+#define SSTATUS_FS_OFF     (0UL << 13)
+#define SSTATUS_FS_INITIAL (1UL << 13)
+#define SSTATUS_FS_CLEAN   (2UL << 13)
+#define SSTATUS_FS_DIRTY   (3UL << 13)
 
 /* sie / sip bits */
 #define SIE_SSIE (1UL << 1)      /* Supervisor Software Interrupt */

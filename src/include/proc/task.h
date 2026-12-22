@@ -49,12 +49,25 @@ struct task_context {
     uint64_t s11;
 };
 
+/* Layout MUST match src/arch/riscv64/fpu.S */
+struct fpu_state {
+    uint64_t f[32];
+    uint32_t fcsr;
+    uint32_t _pad;
+};
+
+void fpu_save(struct fpu_state *st);
+void fpu_restore(const struct fpu_state *st);
+
 typedef void (*kthread_fn_t)(void *arg);
 
 struct task_struct {
     int pid;
     int ppid;
+    int pgid;
+    uint32_t umask;
     char name[TASK_NAME_LEN];
+    char exec_path[VFS_PATH_MAX];
     enum task_state state;
     int exit_code;
 
@@ -64,6 +77,8 @@ struct task_struct {
     pagetable_t user_pgtbl;
     struct trap_frame *trap_frame;
     struct task_context context;
+    struct fpu_state fpu;
+    bool fpu_used;
 
     uintptr_t brk_start;
     uintptr_t brk_cur;
@@ -72,7 +87,9 @@ struct task_struct {
     char cwd[VFS_PATH_MAX];
 
     uint32_t pending_signals;
+    uint64_t sig_mask;
     uint64_t sig_handlers[32];
+    uintptr_t clear_child_tid;
 
     uint32_t time_slice;
     uint64_t total_ticks;
@@ -95,10 +112,13 @@ struct task_struct *task_current(void);
 
 int kthread_create(const char *name, kthread_fn_t fn, void *arg);
 int user_spawn(const char *path, int argc, char *const argv[]);
-int task_fork(struct trap_frame *parent_tf);
-int task_execve(struct trap_frame *tf, const char *path, int argc, char *const argv[]);
+int task_fork(struct trap_frame *parent_tf, uintptr_t child_stack);
+int task_execve(struct trap_frame *tf, const char *path, int argc, char *const argv[],
+                int envc, char *const envp[]);
 void task_exit(int code) __attribute__((noreturn));
 int task_wait(int target_pid, int *exit_code);
+int task_wait_flags(int target_pid, int *exit_code, bool nohang);
+uint16_t sched_task_count(void);
 
 int task_fd_alloc(struct task_struct *t, struct file *f);
 struct file *task_fd_get(struct task_struct *t, int fd);
