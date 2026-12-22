@@ -122,6 +122,15 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ---
 
+## 阶段架构文档（Architecture Docs）
+
+> **强制规范**：每完成一个 Phase，必须同步编写对应的 `docs/phaseN.md`（覆盖动机、设计权衡、架构图、代码拆解、先进思想、踩坑与验证）。
+
+- 完整索引：[docs/README.md](./docs/README.md)
+- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md)
+
+---
+
 ## 5. 目录结构
 
 ```text
@@ -129,6 +138,7 @@ myos/
 ├── Makefile                    # 构建、BusyBox 获取、Ext2 镜像与 QEMU 启动/调试入口
 ├── PLAN.md                     # 本开发计划书
 ├── README.md                   # 项目说明与快速开始
+├── docs/                       # 各 Phase 架构与工程设计文档（phase0.md .. phaseN.md）
 ├── linker.ld                   # RISC-V 内核链接脚本 (0x80200000)
 ├── src/
 │   ├── boot/                   # entry.S 启动汇编

@@ -23,6 +23,20 @@ make run
 ## 项目文档
 
 - [详细开发计划书 (PLAN.md)](./PLAN.md)
+- [阶段架构与工程设计文档索引 (docs/README.md)](./docs/README.md)
+
+### 阶段架构文档（Architecture Docs）
+
+> **强制规范**：每完成一个 Phase，必须同步编写对应的 `docs/phaseN.md`，记录背景动机、设计权衡、架构图、代码拆解、先进思想与排错验证。
+
+- [Phase 0：S-Mode 点火起飞与 NS16550A UART](./docs/phase0.md)
+- [Phase 1：Trap 异常/中断、OpenSBI 时钟与 PLIC](./docs/phase1.md)
+- [Phase 2：DTB 解析、PMM、Sv39（W^X + 直映）与 `kmalloc`](./docs/phase2.md)
+- [Phase 3：类 Linux `task_struct`、自旋锁、抢占式调度与睡眠唤醒](./docs/phase3.md)
+- [Phase 4：双态 `sscratch` Trap、VFS、`initramfs`、ELF64 与 U-Mode 系统调用](./docs/phase4.md)
+- [Phase 5：POSIX 管道、信号、VirtIO-Blk MMIO v2 与可读写 Ext2](./docs/phase5.md)
+- [Phase 6：SOTA Linux ABI（CoW `fork`、惰性 RV64D FPU、static-PIE + `auxv`）](./docs/phase6.md)
+- [Phase 7：现代 Linux TTY 行规程、阻塞 `ppoll`/`pselect6`、`binary` Shell 与 `sysmon` TUI](./docs/phase7.md)
 
 ## 当前状态
 
