@@ -18,6 +18,7 @@ static bool g_sched_ready = false;
 static int g_next_pid = 1;
 static int g_rr_cursor = 0;
 static int g_ticks_chan;
+static volatile int g_fg_pid = -1;
 
 static const char *task_state_name(enum task_state st) {
     switch (st) {
@@ -255,6 +256,7 @@ void sched_init(void) {
     g_idle_task.satp = vmm_kernel_satp();
     g_idle_task.time_slice = DEFAULT_TIME_SLICE;
     g_idle_task.parent = &g_idle_task;
+    strncpy(g_idle_task.cwd, "/", VFS_PATH_MAX - 1);
 
     g_tasks[0] = &g_idle_task;
     g_current = &g_idle_task;
@@ -294,6 +296,7 @@ int kthread_create(const char *name, kthread_fn_t fn, void *arg) {
     t->time_slice = DEFAULT_TIME_SLICE;
     t->entry = fn;
     t->entry_arg = arg;
+    strncpy(t->cwd, "/", VFS_PATH_MAX - 1);
     t->context.ra = (uint64_t)(uintptr_t)kthread_bootstrap;
     t->context.sp = (uint64_t)((uintptr_t)kstack + TASK_KSTACK_SIZE);
 
@@ -359,6 +362,7 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
     t->brk_cur = res.brk_start;
     t->mmap_next = USER_MMAP_BASE;
     t->time_slice = DEFAULT_TIME_SLICE;
+    strncpy(t->cwd, "/", VFS_PATH_MAX - 1);
 
     /* Open stdin (0), stdout (1), stderr (2) on /dev/console */
     struct file *con = vfs_open("/dev/console", O_RDWR);
@@ -425,6 +429,9 @@ int task_fork(struct trap_frame *parent_tf) {
     child->brk_cur = parent->brk_cur;
     child->mmap_next = parent->mmap_next;
     child->time_slice = DEFAULT_TIME_SLICE;
+    strncpy(child->cwd, parent->cwd, VFS_PATH_MAX - 1);
+    child->cwd[VFS_PATH_MAX - 1] = '\0';
+    memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
 
     for (int i = 0; i < MAX_FDS; i++) {
         if (parent->fds[i]) {
@@ -535,6 +542,7 @@ void task_exit(int code) {
     g_current->exit_code = code;
     g_current->state = TASK_ZOMBIE;
     if (g_current->parent && g_current->parent != &g_idle_task) {
+        g_current->parent->pending_signals |= (1U << SIGCHLD);
         wakeup_locked(g_current->parent);
     }
 
@@ -753,5 +761,86 @@ void sched_print_tasks(void) {
                 task_state_name(snaps[i].state),
                 snaps[i].total_ticks, snaps[i].switches,
                 snaps[i].name);
+    }
+}
+
+void sched_set_fg_pid(int pid) {
+    g_fg_pid = pid;
+}
+
+int sched_get_fg_pid(void) {
+    return g_fg_pid;
+}
+
+int task_kill(int pid, int sig) {
+    if (!g_sched_ready || sig <= 0 || sig >= 32 || pid <= 0) {
+        return -1;
+    }
+
+    spin_lock(&g_sched_lock);
+    int found = -1;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task_struct *t = g_tasks[i];
+        if (t && t->pid == pid && t->state != TASK_ZOMBIE) {
+            t->pending_signals |= (1U << sig);
+            if (t->state == TASK_SLEEPING && sig != SIGCHLD) {
+                t->sleep_chan = NULL;
+                t->wake_tick = 0;
+                t->state = TASK_RUNNABLE;
+            }
+            found = 0;
+            break;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+    return found;
+}
+
+bool task_should_terminate(const struct task_struct *t) {
+    if (!t || !t->user_pgtbl) {
+        return false;
+    }
+    uint32_t pend = t->pending_signals;
+    if (pend & (1U << SIGKILL)) {
+        return true;
+    }
+    if ((pend & (1U << SIGINT)) && t->sig_handlers[SIGINT] != SIG_IGN) {
+        return true;
+    }
+    if ((pend & (1U << SIGTERM)) && t->sig_handlers[SIGTERM] != SIG_IGN) {
+        return true;
+    }
+    return false;
+}
+
+void task_check_signals(struct trap_frame *tf) {
+    UNUSED(tf);
+    struct task_struct *cur = g_current;
+    if (!cur || !cur->user_pgtbl) {
+        return;
+    }
+
+    int fatal_sig = 0;
+    spin_lock(&g_sched_lock);
+    cur->pending_signals &= ~(1U << SIGCHLD);
+
+    if (cur->pending_signals & (1U << SIGKILL)) {
+        cur->pending_signals &= ~(1U << SIGKILL);
+        fatal_sig = SIGKILL;
+    } else if (cur->pending_signals & (1U << SIGINT)) {
+        cur->pending_signals &= ~(1U << SIGINT);
+        if (cur->sig_handlers[SIGINT] != SIG_IGN) {
+            fatal_sig = SIGINT;
+        }
+    } else if (cur->pending_signals & (1U << SIGTERM)) {
+        cur->pending_signals &= ~(1U << SIGTERM);
+        if (cur->sig_handlers[SIGTERM] != SIG_IGN) {
+            fatal_sig = SIGTERM;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+
+    if (fatal_sig > 0) {
+        task_exit(128 + fatal_sig);
     }
 }

@@ -107,6 +107,9 @@ void trap_handler(struct trap_frame *tf) {
                 kprintf("[trap] unexpected interrupt: cause=%lu\n", code);
                 break;
         }
+        if ((tf->sstatus & SSTATUS_SPP) == 0) {
+            task_check_signals(tf);
+        }
         return;
     }
 
@@ -117,6 +120,7 @@ void trap_handler(struct trap_frame *tf) {
         csr_set(sstatus, SSTATUS_SIE);
         syscall_dispatch(tf);
         csr_clear(sstatus, SSTATUS_SIE);
+        task_check_signals(tf);
         return;
     }
 

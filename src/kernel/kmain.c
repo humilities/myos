@@ -3,6 +3,8 @@
 #include "arch/riscv64/trap.h"
 #include "drivers/plic.h"
 #include "drivers/uart.h"
+#include "drivers/virtio_blk.h"
+#include "fs/ext2.h"
 #include "fs/vfs.h"
 #include "kprintf.h"
 #include "lib/spinlock.h"
@@ -37,7 +39,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-4: Boot, Sv39, Sched, VFS, U-Mode, Sys \n");
+    kprintf("   Phase 0-5: Boot, Sv39, Sched, VFS, Shell, Ext2 \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -316,6 +318,24 @@ static void user_self_test(void) {
     kprintf("[test] user self-test passed! (zero PMM leaks)\n");
 }
 
+static void phase5_self_test(void) {
+    kprintf("[test] running phase5 self-test (/bin/phase5test)...\n");
+
+    char *argv[] = { "/bin/phase5test", NULL };
+    int pid = user_spawn("/bin/phase5test", 1, argv);
+    if (pid < 0) {
+        panic("phase5test: failed to spawn /bin/phase5test");
+    }
+
+    int code = -1;
+    int wpid = task_wait(pid, &code);
+    if (wpid != pid || code != 0) {
+        panic("phase5test: /bin/phase5test failed (wpid=%d code=%d)", wpid, code);
+    }
+
+    kprintf("[test] phase5 self-test passed!\n");
+}
+
 static int split_args(char *line, char *argv[], int max_args) {
     int argc = 0;
     char *p = line;
@@ -358,12 +378,15 @@ static void print_help(void) {
     kprintf("  mem                 - Show DTB, PMM, Sv39, and heap status\n");
     kprintf("  ps                  - List tasks and scheduler statistics\n");
     kprintf("  spawn               - Spawn a background sleeping demo thread\n");
+    kprintf("  sh                  - Launch interactive U-Mode Unix shell (/bin/sh)\n");
+    kprintf("  diskinfo            - Show Ext2 /disk status\n");
     kprintf("  ls [path]           - Run /bin/ls in U-Mode\n");
     kprintf("  cat <path>          - Run /bin/cat in U-Mode\n");
     kprintf("  exec <path> [args]  - Run an ELF64 binary in U-Mode\n");
     kprintf("  mmtest              - Run PMM / Sv39 / kmalloc self-test\n");
     kprintf("  schedtest           - Run preemption / spinlock / sleep self-test\n");
     kprintf("  usertest            - Run /bin/forktest (fork/exec/brk/mmap/procfs)\n");
+    kprintf("  phase5test          - Run /bin/phase5test (pipe/sig/tmpfs/ext2)\n");
     kprintf("  ebreak              - Trigger a recoverable ebreak exception\n");
     kprintf("  fault               - Trigger an Sv39 load page fault\n");
     kprintf("  panic               - Trigger a test kernel panic\n");
@@ -403,6 +426,19 @@ static void run_command(const char *cmd) {
         } else {
             kprintf("Spawned demo_bg (pid=%d, sleeps 1s)\n", pid);
         }
+    } else if (strcmp(argv[0], "sh") == 0) {
+        char *uargv[] = { "/bin/sh", NULL };
+        int pid = user_spawn("/bin/sh", 1, uargv);
+        if (pid < 0) {
+            kprintf("Failed to launch /bin/sh\n");
+        } else {
+            sched_set_fg_pid(pid);
+            int code = 0;
+            task_wait(pid, &code);
+            sched_set_fg_pid(-1);
+        }
+    } else if (strcmp(argv[0], "diskinfo") == 0) {
+        ext2_print_info();
     } else if (strcmp(argv[0], "ls") == 0) {
         char *uargv[] = { "/bin/ls", (argc > 1) ? argv[1] : "/", NULL };
         run_user_cmd("/bin/ls", (argc > 1) ? 2 : 1, uargv);
@@ -425,6 +461,8 @@ static void run_command(const char *cmd) {
         sched_self_test();
     } else if (strcmp(argv[0], "usertest") == 0) {
         user_self_test();
+    } else if (strcmp(argv[0], "phase5test") == 0) {
+        phase5_self_test();
     } else if (strcmp(argv[0], "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
@@ -483,6 +521,7 @@ static void kconsole_thread(void *arg) {
     mm_self_test();
     sched_self_test();
     user_self_test();
+    phase5_self_test();
 
     debug_console_loop();
 }
@@ -518,9 +557,14 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
     kmalloc_get_stats(&kstats);
     kprintf("[init] kernel heap ready (%lu bytes available)\n", (uint64_t)kstats.free_bytes);
 
-    /* Phase 4: VFS, /dev, /proc, and embedded USTAR initramfs */
+    /* Phase 4: VFS, /dev, /proc, /tmp, and embedded USTAR initramfs */
     vfs_init();
     initramfs_init();
+
+    /* Phase 5: VirtIO-Blk MMIO 1.0 driver and Ext2 root disk at /disk */
+    if (virtio_blk_init()) {
+        ext2_mount("/disk");
+    }
 
     /* Phase 1: PLIC external IRQ and SBI timer IRQ */
     plic_init();

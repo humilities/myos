@@ -15,6 +15,14 @@
 #define TASK_KSTACK_SIZE   (TASK_KSTACK_PAGES * PAGE_SIZE)
 #define DEFAULT_TIME_SLICE 1U
 
+/* Standard POSIX signal numbers */
+#define SIGINT  2
+#define SIGKILL 9
+#define SIGTERM 15
+#define SIGCHLD 17
+#define SIG_DFL 0UL
+#define SIG_IGN 1UL
+
 enum task_state {
     TASK_UNUSED = 0,
     TASK_RUNNABLE,
@@ -61,6 +69,10 @@ struct task_struct {
     uintptr_t brk_cur;
     uintptr_t mmap_next;
     struct file *fds[MAX_FDS];
+    char cwd[VFS_PATH_MAX];
+
+    uint32_t pending_signals;
+    uint64_t sig_handlers[32];
 
     uint32_t time_slice;
     uint64_t total_ticks;
@@ -91,6 +103,12 @@ int task_wait(int target_pid, int *exit_code);
 int task_fd_alloc(struct task_struct *t, struct file *f);
 struct file *task_fd_get(struct task_struct *t, int fd);
 int task_fd_close(struct task_struct *t, int fd);
+
+int task_kill(int pid, int sig);
+bool task_should_terminate(const struct task_struct *t);
+void task_check_signals(struct trap_frame *tf);
+void sched_set_fg_pid(int pid);
+int sched_get_fg_pid(void);
 
 void sched_yield(void);
 bool sched_on_tick(void);

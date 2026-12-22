@@ -10,6 +10,9 @@
 #define O_RDONLY 0x0U
 #define O_WRONLY 0x1U
 #define O_RDWR   0x2U
+#define O_CREAT  0x40U
+#define O_TRUNC  0x200U
+#define O_APPEND 0x400U
 #define AT_FDCWD (-100)
 
 /* Linux dirent64 d_type values */
@@ -22,13 +25,18 @@ enum vnode_type {
     VNODE_FILE    = 1,
     VNODE_DIR     = 2,
     VNODE_CHARDEV = 3,
+    VNODE_PIPE    = 4,
 };
 
 struct vnode;
+struct file;
 
 struct vnode_ops {
     ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t count);
     ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t count);
+    int (*truncate)(struct vnode *vn);
+    struct vnode *(*create)(struct vnode *dir, const char *name);
+    void (*close)(struct file *f);
 };
 
 struct vnode {
@@ -60,12 +68,14 @@ struct linux_dirent64 {
 };
 
 void vfs_init(void);
+int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size);
 struct vnode *vfs_lookup(const char *path);
 struct vnode *vfs_mkdir_p(const char *path);
 struct vnode *vfs_add_file(const char *path, enum vnode_type type,
                            const struct vnode_ops *ops, void *priv, size_t size);
 
 struct file *vfs_open(const char *path, uint32_t flags);
+struct file *vfs_open_at(const char *cwd, const char *path, uint32_t flags);
 void vfs_close(struct file *f);
 struct file *vfs_file_dup(struct file *f);
 ssize_t vfs_read(struct file *f, void *buf, size_t count);

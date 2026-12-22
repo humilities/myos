@@ -18,7 +18,7 @@ make
 make run
 ```
 
-> 退出 QEMU：按 `Ctrl-A` 然后按 `X`，或在内核控制台输入 `halt` 通过 OpenSBI 关机。
+> 退出 QEMU：按 `Ctrl-A` 然后按 `X`，或在内核控制台输入 `halt` 通过 OpenSBI 关机。进入内核后输入 `sh` 可启动支持管道（`|`）与重定向（`<` / `>`）的用户态 Unix Shell。
 
 ## 项目文档
 
@@ -32,4 +32,4 @@ make run
 - [x] Phase 2: 设备树（DTB）解析、PMM、Sv39 三级页表与 `kmalloc` 内核堆
 - [x] Phase 3: 类 Linux 进程模型（`task_struct`）、`switch_to` 抢占式调度、自旋锁与睡眠/唤醒
 - [x] Phase 4: VFS、USTAR `initramfs`、`/dev` & `/proc`、ELF64 加载、U-Mode 与 Linux 兼容系统调用
-- [ ] Phase 5: Shell、VirtIO 磁盘驱动与 musl libc / BusyBox 适配
+- [x] Phase 5: 管道/信号、可写 `tmpfs`、VirtIO-Blk + Ext2 `/disk` 持久化存储、交互式 Unix Shell (`/bin/sh`)（musl libc / BusyBox 为后续扩展目标）

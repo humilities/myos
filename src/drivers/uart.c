@@ -22,7 +22,7 @@
 #define UART_LSR_DR        (1U << 0)
 #define UART_LSR_THRE      (1U << 5)
 
-#define UART_RX_BUF_SIZE 128U
+#define UART_RX_BUF_SIZE 512U
 
 static volatile uint8_t g_rx_buf[UART_RX_BUF_SIZE];
 static volatile uint32_t g_rx_head = 0;
@@ -86,9 +86,14 @@ int uart_getc_nonblock(void) {
 
 void uart_handle_irq(void) {
     bool got_any = false;
+    bool got_sigint = false;
     spin_lock(&g_uart_rx_lock);
     int ch;
     while ((ch = uart_getc_nonblock()) >= 0) {
+        if (ch == 0x03 && sched_is_running() && sched_get_fg_pid() > 0) {
+            got_sigint = true;
+            continue;
+        }
         uint32_t next = (g_rx_head + 1U) % UART_RX_BUF_SIZE;
         if (next != g_rx_tail) {
             g_rx_buf[g_rx_head] = (uint8_t)ch;
@@ -98,6 +103,10 @@ void uart_handle_irq(void) {
     }
     spin_unlock(&g_uart_rx_lock);
 
+    if (got_sigint) {
+        uart_puts("^C\n");
+        task_kill(sched_get_fg_pid(), SIGINT);
+    }
     if (got_any && sched_is_running()) {
         task_wakeup(&g_uart_rx_chan);
     }
@@ -125,6 +134,10 @@ int uart_rx_pop(void) {
 int uart_getc_blocking(void) {
     spin_lock(&g_uart_rx_lock);
     while (g_rx_head == g_rx_tail) {
+        if (task_should_terminate(task_current())) {
+            spin_unlock(&g_uart_rx_lock);
+            return -1;
+        }
         task_sleep(&g_uart_rx_chan, &g_uart_rx_lock);
     }
     uint8_t ch = g_rx_buf[g_rx_tail];

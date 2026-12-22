@@ -80,9 +80,9 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ### Phase 5：POSIX 生态与可玩性扩展（持续迭代）
 **目标**：让 MyOS 成为一个真正可交互、有生态潜力的类 Linux 系统。
-- [ ] **管道与信号**：实现 `sys_pipe2 (59)`、`sys_dup3 (24)` 以及基础信号机制（`SIGINT`、`SIGCHLD`）。
-- [ ] **类 Unix Shell**：实现支持命令解析、管道 `|`、输入输出重定向 `>` / `<` 的交互式 Shell。
-- [ ] **持久化存储**：编写 **VirtIO-Blk** 块设备驱动，接入 **Ext2** 或 **FAT32** 文件系统，支持文件读写持久化。
+- [x] **管道与信号**：实现 `sys_pipe2 (59)`、`sys_dup3 (24)` 以及基础信号机制（`SIGINT`、`SIGCHLD`）。
+- [x] **类 Unix Shell**：实现支持命令解析、管道 `|`、输入输出重定向 `>` / `<` 的交互式 Shell。
+- [x] **持久化存储**：编写 **VirtIO-Blk** 块设备驱动，接入 **Ext2** 或 **FAT32** 文件系统，支持文件读写持久化。
 - [ ] **终极挑战 —— musl libc & BusyBox**：补全 TLS (`tp` 寄存器)、`ioctl`、`stat` 等系统调用，尝试直接运行基于 musl 编译的原生 **BusyBox**！
 
 ---

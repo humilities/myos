@@ -113,26 +113,15 @@ static ssize_t zero_read(struct vnode *vn, size_t offset, void *buf, size_t coun
     return (ssize_t)count;
 }
 
-static const struct vnode_ops g_console_ops = {
-    .read = console_read,
-    .write = console_write,
-};
-
-static const struct vnode_ops g_null_ops = {
-    .read = null_read,
-    .write = null_write,
-};
-
-static const struct vnode_ops g_zero_ops = {
-    .read = zero_read,
-    .write = null_write,
-};
+static const struct vnode_ops g_console_ops = { .read = console_read, .write = console_write };
+static const struct vnode_ops g_null_ops    = { .read = null_read,    .write = null_write };
+static const struct vnode_ops g_zero_ops    = { .read = zero_read,    .write = null_write };
 
 /* ---------- /proc virtual files ---------- */
 
 static ssize_t proc_version_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
     UNUSED(vn);
-    static const char version_str[] = "MyOS 0.4.0 (riscv64) Linux-like POSIX kernel\n";
+    static const char version_str[] = "MyOS 0.5.0 (riscv64) Linux-like POSIX kernel\n";
     return slice_read(version_str, sizeof(version_str) - 1, offset, buf, count);
 }
 
@@ -171,9 +160,70 @@ static ssize_t proc_meminfo_read(struct vnode *vn, size_t offset, void *buf, siz
     return slice_read(tmp, sb.len, offset, buf, count);
 }
 
-static const struct vnode_ops g_proc_version_ops = { .read = proc_version_read, .write = NULL };
-static const struct vnode_ops g_proc_uptime_ops  = { .read = proc_uptime_read,  .write = NULL };
-static const struct vnode_ops g_proc_meminfo_ops = { .read = proc_meminfo_read, .write = NULL };
+static const struct vnode_ops g_proc_version_ops = { .read = proc_version_read };
+static const struct vnode_ops g_proc_uptime_ops  = { .read = proc_uptime_read };
+static const struct vnode_ops g_proc_meminfo_ops = { .read = proc_meminfo_read };
+
+/* ---------- Writable /tmp (tmpfs) ---------- */
+
+struct tmpfs_data {
+    uint8_t *data;
+    size_t cap;
+};
+
+static ssize_t tmpfs_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    struct tmpfs_data *td = (struct tmpfs_data *)vn->priv;
+    if (!td || !td->data || offset >= vn->size || count == 0) {
+        return 0;
+    }
+    return slice_read((const char *)td->data, vn->size, offset, buf, count);
+}
+
+static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, size_t count) {
+    struct tmpfs_data *td = (struct tmpfs_data *)vn->priv;
+    if (!td) {
+        return -1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    size_t end = offset + count;
+    if (end < offset) {
+        return -1;
+    }
+    if (end > td->cap) {
+        size_t new_cap = (td->cap == 0) ? 256UL : td->cap;
+        while (new_cap < end) {
+            new_cap *= 2UL;
+        }
+        uint8_t *new_buf = (uint8_t *)krealloc(td->data, new_cap);
+        if (!new_buf) {
+            return -1;
+        }
+        td->data = new_buf;
+        td->cap = new_cap;
+    }
+    if (offset > vn->size) {
+        memset(td->data + vn->size, 0, offset - vn->size);
+    }
+    memcpy(td->data + offset, buf, count);
+    if (end > vn->size) {
+        vn->size = end;
+    }
+    return (ssize_t)count;
+}
+
+static int tmpfs_truncate(struct vnode *vn) {
+    vn->size = 0;
+    return 0;
+}
+
+static const struct vnode_ops g_tmpfs_file_ops = {
+    .read = tmpfs_read,
+    .write = tmpfs_write,
+    .truncate = tmpfs_truncate,
+};
 
 /* ---------- Tree helpers ---------- */
 
@@ -224,6 +274,29 @@ static void add_child_locked(struct vnode *dir, struct vnode *child) {
         tail->next_sibling = child;
     }
 }
+
+static struct vnode *tmpfs_dir_create(struct vnode *dir, const char *name) {
+    struct tmpfs_data *td = (struct tmpfs_data *)kmalloc(sizeof(struct tmpfs_data));
+    if (!td) {
+        return NULL;
+    }
+    td->data = NULL;
+    td->cap = 0;
+
+    struct vnode *vn = alloc_vnode(name, VNODE_FILE, &g_tmpfs_file_ops, td, 0);
+    if (!vn) {
+        kfree(td);
+        return NULL;
+    }
+    spin_lock(&g_vfs_lock);
+    add_child_locked(dir, vn);
+    spin_unlock(&g_vfs_lock);
+    return vn;
+}
+
+static const struct vnode_ops g_tmpfs_dir_ops = {
+    .create = tmpfs_dir_create,
+};
 
 static bool next_component(const char **cursor, char *out, size_t out_size) {
     const char *p = *cursor;
@@ -287,6 +360,40 @@ static struct vnode *mkdir_p_locked(const char *path) {
     return cur;
 }
 
+static int split_parent_leaf(const char *path, char *parent_out, size_t p_cap,
+                             char *leaf_out, size_t l_cap) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        len--;
+    }
+
+    size_t slash = len;
+    while (slash > 0 && path[slash - 1] != '/') {
+        slash--;
+    }
+
+    if (slash == 0) {
+        if (p_cap < 2 || len >= l_cap) {
+            return -1;
+        }
+        parent_out[0] = '/';
+        parent_out[1] = '\0';
+        memcpy(leaf_out, path, len);
+        leaf_out[len] = '\0';
+    } else {
+        size_t plen = (slash > 1) ? (slash - 1) : 1;
+        size_t nlen = len - slash;
+        if (plen >= p_cap || nlen == 0 || nlen >= l_cap) {
+            return -1;
+        }
+        memcpy(parent_out, path, plen);
+        parent_out[plen] = '\0';
+        memcpy(leaf_out, path + slash, nlen);
+        leaf_out[nlen] = '\0';
+    }
+    return 0;
+}
+
 /* ---------- Public VFS API ---------- */
 
 void vfs_init(void) {
@@ -300,6 +407,10 @@ void vfs_init(void) {
     vfs_mkdir_p("/dev");
     vfs_mkdir_p("/etc");
     vfs_mkdir_p("/proc");
+    struct vnode *tmp_dir = vfs_mkdir_p("/tmp");
+    if (tmp_dir) {
+        tmp_dir->ops = &g_tmpfs_dir_ops;
+    }
 
     vfs_add_file("/dev/console", VNODE_CHARDEV, &g_console_ops, NULL, 0);
     vfs_add_file("/dev/null",    VNODE_CHARDEV, &g_null_ops,    NULL, 0);
@@ -308,6 +419,66 @@ void vfs_init(void) {
     vfs_add_file("/proc/version", VNODE_FILE, &g_proc_version_ops, NULL, 0);
     vfs_add_file("/proc/uptime",  VNODE_FILE, &g_proc_uptime_ops,  NULL, 0);
     vfs_add_file("/proc/meminfo", VNODE_FILE, &g_proc_meminfo_ops, NULL, 0);
+}
+
+int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size) {
+    if (!input || !out || out_size < 2) {
+        return -1;
+    }
+
+    const char *base = (input[0] == '/') ? "/" : ((cwd && cwd[0] == '/') ? cwd : "/");
+    char parts[32][VFS_NAME_MAX];
+    int depth = 0;
+
+    const char *p = base;
+    char comp[VFS_NAME_MAX];
+    while (next_component(&p, comp, sizeof(comp))) {
+        if (strcmp(comp, ".") == 0) {
+            continue;
+        }
+        if (strcmp(comp, "..") == 0) {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth < 32) {
+            strncpy(parts[depth++], comp, VFS_NAME_MAX - 1);
+            parts[depth - 1][VFS_NAME_MAX - 1] = '\0';
+        }
+    }
+
+    p = input;
+    while (next_component(&p, comp, sizeof(comp))) {
+        if (strcmp(comp, ".") == 0) {
+            continue;
+        }
+        if (strcmp(comp, "..") == 0) {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth < 32) {
+            strncpy(parts[depth++], comp, VFS_NAME_MAX - 1);
+            parts[depth - 1][VFS_NAME_MAX - 1] = '\0';
+        }
+    }
+
+    if (depth == 0) {
+        out[0] = '/';
+        out[1] = '\0';
+        return 0;
+    }
+
+    size_t pos = 0;
+    for (int i = 0; i < depth; i++) {
+        size_t clen = strlen(parts[i]);
+        if (pos + 1 + clen >= out_size) {
+            return -1;
+        }
+        out[pos++] = '/';
+        memcpy(out + pos, parts[i], clen);
+        pos += clen;
+    }
+    out[pos] = '\0';
+    return 0;
 }
 
 struct vnode *vfs_lookup(const char *path) {
@@ -332,37 +503,8 @@ struct vnode *vfs_add_file(const char *path, enum vnode_type type,
 
     char parent_path[VFS_PATH_MAX];
     char leaf[VFS_NAME_MAX];
-
-    size_t len = strlen(path);
-    while (len > 1 && path[len - 1] == '/') {
-        len--;
-    }
-
-    size_t slash = len;
-    while (slash > 0 && path[slash - 1] != '/') {
-        slash--;
-    }
-
-    if (slash == 0) {
-        strncpy(parent_path, "/", sizeof(parent_path) - 1);
-        parent_path[sizeof(parent_path) - 1] = '\0';
-        size_t nlen = len < VFS_NAME_MAX - 1 ? len : VFS_NAME_MAX - 1;
-        memcpy(leaf, path, nlen);
-        leaf[nlen] = '\0';
-    } else {
-        size_t plen = slash > 1 ? slash - 1 : 1;
-        if (plen >= sizeof(parent_path)) {
-            return NULL;
-        }
-        memcpy(parent_path, path, plen);
-        parent_path[plen] = '\0';
-
-        size_t nlen = len - slash;
-        if (nlen == 0 || nlen >= sizeof(leaf)) {
-            return NULL;
-        }
-        memcpy(leaf, path + slash, nlen);
-        leaf[nlen] = '\0';
+    if (split_parent_leaf(path, parent_path, sizeof(parent_path), leaf, sizeof(leaf)) != 0) {
+        return NULL;
     }
 
     spin_lock(&g_vfs_lock);
@@ -392,10 +534,33 @@ struct vnode *vfs_add_file(const char *path, enum vnode_type type,
     return vn;
 }
 
-struct file *vfs_open(const char *path, uint32_t flags) {
-    struct vnode *vn = vfs_lookup(path);
+struct file *vfs_open_at(const char *cwd, const char *path, uint32_t flags) {
+    char resolved[VFS_PATH_MAX];
+    if (vfs_resolve_path(cwd, path, resolved, sizeof(resolved)) != 0) {
+        return NULL;
+    }
+
+    struct vnode *vn = vfs_lookup(resolved);
+    if (!vn && (flags & O_CREAT)) {
+        char parent_path[VFS_PATH_MAX];
+        char leaf[VFS_NAME_MAX];
+        if (split_parent_leaf(resolved, parent_path, sizeof(parent_path), leaf, sizeof(leaf)) != 0) {
+            return NULL;
+        }
+        struct vnode *dir = vfs_lookup(parent_path);
+        if (!dir || dir->type != VNODE_DIR || !dir->ops || !dir->ops->create) {
+            return NULL;
+        }
+        vn = dir->ops->create(dir, leaf);
+    }
     if (!vn) {
         return NULL;
+    }
+
+    if ((flags & O_TRUNC) && vn->type == VNODE_FILE && vn->ops && vn->ops->truncate) {
+        if (vn->ops->truncate(vn) != 0) {
+            return NULL;
+        }
     }
 
     struct file *f = (struct file *)kmalloc(sizeof(struct file));
@@ -403,10 +568,14 @@ struct file *vfs_open(const char *path, uint32_t flags) {
         return NULL;
     }
     f->vnode = vn;
-    f->offset = 0;
+    f->offset = (flags & O_APPEND) ? vn->size : 0;
     f->flags = flags;
     f->refcount = 1;
     return f;
+}
+
+struct file *vfs_open(const char *path, uint32_t flags) {
+    return vfs_open_at("/", path, flags);
 }
 
 struct file *vfs_file_dup(struct file *f) {
@@ -432,6 +601,9 @@ void vfs_close(struct file *f) {
     spin_unlock(&g_vfs_lock);
 
     if (should_free) {
+        if (f->vnode && f->vnode->ops && f->vnode->ops->close) {
+            f->vnode->ops->close(f);
+        }
         kfree(f);
     }
 }
@@ -450,6 +622,9 @@ ssize_t vfs_read(struct file *f, void *buf, size_t count) {
 ssize_t vfs_write(struct file *f, const void *buf, size_t count) {
     if (!f || !f->vnode || !f->vnode->ops || !f->vnode->ops->write) {
         return -1;
+    }
+    if ((f->flags & O_APPEND) && f->vnode->type == VNODE_FILE) {
+        f->offset = f->vnode->size;
     }
     ssize_t n = f->vnode->ops->write(f->vnode, f->offset, buf, count);
     if (n > 0 && f->vnode->type == VNODE_FILE) {

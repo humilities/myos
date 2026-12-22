@@ -1,4 +1,5 @@
 #include "proc/syscall.h"
+#include "fs/pipe.h"
 #include "fs/vfs.h"
 #include "kprintf.h"
 #include "mm/kmalloc.h"
@@ -21,7 +22,7 @@ static int64_t sys_openat(int dirfd, uintptr_t path_uptr, uint32_t flags) {
         return -EINVAL;
     }
 
-    struct file *f = vfs_open(path, flags);
+    struct file *f = vfs_open_at(cur->cwd, path, flags);
     if (!f) {
         return -ENOENT;
     }
@@ -31,6 +32,131 @@ static int64_t sys_openat(int dirfd, uintptr_t path_uptr, uint32_t flags) {
         return -EMFILE;
     }
     return (int64_t)fd;
+}
+
+static int64_t sys_getcwd(uintptr_t buf_uptr, size_t size) {
+    struct task_struct *cur = task_current();
+    size_t len = strlen(cur->cwd) + 1;
+    if (size < len) {
+        return -ERANGE;
+    }
+    if (copy_to_user(cur->user_pgtbl, buf_uptr, cur->cwd, len) != 0) {
+        return -EFAULT;
+    }
+    return (int64_t)buf_uptr;
+}
+
+static int64_t sys_chdir(uintptr_t path_uptr) {
+    struct task_struct *cur = task_current();
+    char path[VFS_PATH_MAX];
+    char resolved[VFS_PATH_MAX];
+    if (copy_str_from_user(cur->user_pgtbl, path, path_uptr, sizeof(path)) != 0) {
+        return -EFAULT;
+    }
+    if (vfs_resolve_path(cur->cwd, path, resolved, sizeof(resolved)) != 0) {
+        return -EINVAL;
+    }
+    struct vnode *vn = vfs_lookup(resolved);
+    if (!vn) {
+        return -ENOENT;
+    }
+    if (vn->type != VNODE_DIR) {
+        return -ENOTDIR;
+    }
+    strncpy(cur->cwd, resolved, VFS_PATH_MAX - 1);
+    cur->cwd[VFS_PATH_MAX - 1] = '\0';
+    return 0;
+}
+
+static int64_t sys_dup(int oldfd) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, oldfd);
+    if (!f) {
+        return -EBADF;
+    }
+    int newfd = task_fd_alloc(cur, f);
+    if (newfd < 0) {
+        return -EMFILE;
+    }
+    vfs_file_dup(f);
+    return (int64_t)newfd;
+}
+
+static int64_t sys_dup3(int oldfd, int newfd) {
+    struct task_struct *cur = task_current();
+    if (oldfd < 0 || oldfd >= MAX_FDS || newfd < 0 || newfd >= MAX_FDS) {
+        return -EBADF;
+    }
+    struct file *f = task_fd_get(cur, oldfd);
+    if (!f) {
+        return -EBADF;
+    }
+    if (oldfd == newfd) {
+        return (int64_t)newfd;
+    }
+    if (cur->fds[newfd]) {
+        task_fd_close(cur, newfd);
+    }
+    cur->fds[newfd] = vfs_file_dup(f);
+    return (int64_t)newfd;
+}
+
+static int64_t sys_pipe2(uintptr_t fds_uptr) {
+    struct task_struct *cur = task_current();
+    struct file *fr = NULL;
+    struct file *fw = NULL;
+    if (pipe_create(&fr, &fw) != 0) {
+        return -ENOMEM;
+    }
+
+    int fd0 = task_fd_alloc(cur, fr);
+    if (fd0 < 0) {
+        vfs_close(fr);
+        vfs_close(fw);
+        return -EMFILE;
+    }
+    int fd1 = task_fd_alloc(cur, fw);
+    if (fd1 < 0) {
+        task_fd_close(cur, fd0);
+        vfs_close(fw);
+        return -EMFILE;
+    }
+
+    int pair[2] = { fd0, fd1 };
+    if (copy_to_user(cur->user_pgtbl, fds_uptr, pair, sizeof(pair)) != 0) {
+        task_fd_close(cur, fd0);
+        task_fd_close(cur, fd1);
+        return -EFAULT;
+    }
+    return 0;
+}
+
+static int64_t sys_kill(int pid, int sig) {
+    if (sig <= 0 || sig >= 32) {
+        return -EINVAL;
+    }
+    return (task_kill(pid, sig) == 0) ? 0 : -ESRCH;
+}
+
+static int64_t sys_rt_sigaction(int sig, uintptr_t act_uptr, uintptr_t oldact_uptr) {
+    struct task_struct *cur = task_current();
+    if (sig <= 0 || sig >= 32 || sig == SIGKILL) {
+        return -EINVAL;
+    }
+    if (oldact_uptr != 0) {
+        uint64_t old_handler = cur->sig_handlers[sig];
+        if (copy_to_user(cur->user_pgtbl, oldact_uptr, &old_handler, sizeof(old_handler)) != 0) {
+            return -EFAULT;
+        }
+    }
+    if (act_uptr != 0) {
+        uint64_t new_handler = SIG_DFL;
+        if (copy_from_user(cur->user_pgtbl, &new_handler, act_uptr, sizeof(new_handler)) != 0) {
+            return -EFAULT;
+        }
+        cur->sig_handlers[sig] = new_handler;
+    }
+    return 0;
 }
 
 static int64_t sys_close(int fd) {
@@ -104,7 +230,7 @@ static int64_t sys_write(int fd, uintptr_t buf_uptr, size_t count) {
         }
         ssize_t n = vfs_write(f, kbuf, chunk);
         if (n < 0) {
-            return (done > 0) ? (int64_t)done : -EINVAL;
+            return (done > 0) ? (int64_t)done : (int64_t)n;
         }
         done += (size_t)n;
         if ((size_t)n < chunk) {
@@ -328,11 +454,26 @@ void syscall_dispatch(struct trap_frame *tf) {
     int64_t ret = -ENOSYS;
 
     switch (nr) {
+        case SYS_getcwd:
+            ret = sys_getcwd((uintptr_t)tf->a0, (size_t)tf->a1);
+            break;
+        case SYS_dup:
+            ret = sys_dup((int)tf->a0);
+            break;
+        case SYS_dup3:
+            ret = sys_dup3((int)tf->a0, (int)tf->a1);
+            break;
+        case SYS_chdir:
+            ret = sys_chdir((uintptr_t)tf->a0);
+            break;
         case SYS_openat:
             ret = sys_openat((int)tf->a0, (uintptr_t)tf->a1, (uint32_t)tf->a2);
             break;
         case SYS_close:
             ret = sys_close((int)tf->a0);
+            break;
+        case SYS_pipe2:
+            ret = sys_pipe2((uintptr_t)tf->a0);
             break;
         case SYS_getdents64:
             ret = sys_getdents64((int)tf->a0, (uintptr_t)tf->a1, (size_t)tf->a2);
@@ -350,6 +491,12 @@ void syscall_dispatch(struct trap_frame *tf) {
         case SYS_sched_yield:
             sched_yield();
             ret = 0;
+            break;
+        case SYS_kill:
+            ret = sys_kill((int)tf->a0, (int)tf->a1);
+            break;
+        case SYS_rt_sigaction:
+            ret = sys_rt_sigaction((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2);
             break;
         case SYS_getpid:
             ret = (int64_t)cur->pid;

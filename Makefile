@@ -20,6 +20,7 @@ QEMU    := qemu-system-riscv64
 BUILD_DIR     := build
 ROOTFS_DIR    := $(BUILD_DIR)/rootfs
 INITRAMFS_TAR := $(BUILD_DIR)/initramfs.tar
+DISK_IMG      := $(BUILD_DIR)/disk.img
 KERNEL_ELF    := $(BUILD_DIR)/myos.elf
 KERNEL_BIN    := $(BUILD_DIR)/myos.bin
 
@@ -49,6 +50,7 @@ C_SRCS := \
 	src/arch/riscv64/trap.c \
 	src/drivers/uart.c \
 	src/drivers/plic.c \
+	src/drivers/virtio_blk.c \
 	src/mm/dtb.c \
 	src/mm/pmm.c \
 	src/mm/vmm.c \
@@ -57,6 +59,8 @@ C_SRCS := \
 	src/lib/spinlock.c \
 	src/lib/kprintf.c \
 	src/fs/vfs.c \
+	src/fs/pipe.c \
+	src/fs/ext2.c \
 	src/fs/initramfs.c \
 	src/proc/elf.c \
 	src/proc/sched.c \
@@ -66,7 +70,7 @@ OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
 
-USER_PROGS := hello ls cat forktest
+USER_PROGS := hello ls cat forktest echo wc grep sh phase5test
 USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
 
 QEMU_FLAGS := -machine virt \
@@ -74,13 +78,16 @@ QEMU_FLAGS := -machine virt \
               -m 128M \
               -smp 1 \
               -nographic \
+              -global virtio-mmio.force-legacy=false \
+              -drive file=$(DISK_IMG),if=none,format=raw,id=x0 \
+              -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
               -kernel $(KERNEL_ELF)
 
 .PHONY: all run debug disasm clean
 
-all: $(KERNEL_ELF) $(KERNEL_BIN)
+all: $(KERNEL_ELF) $(KERNEL_BIN) $(DISK_IMG)
 
-# ---------- User-space programs & USTAR initramfs ----------
+# ---------- User-space programs, USTAR initramfs & Ext2 disk image ----------
 
 $(BUILD_DIR)/user/crt0.o: user/crt0.S
 	@mkdir -p $(dir $@)
@@ -99,8 +106,13 @@ $(ROOTFS_DIR)/etc/motd: user/etc/motd
 	cp $< $@
 
 $(INITRAMFS_TAR): $(USER_BINS) $(ROOTFS_DIR)/etc/motd
-	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/dev $(ROOTFS_DIR)/etc $(ROOTFS_DIR)/proc
+	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/dev $(ROOTFS_DIR)/etc $(ROOTFS_DIR)/proc $(ROOTFS_DIR)/tmp
 	tar --format=ustar -cf $@ -C $(ROOTFS_DIR) .
+
+$(DISK_IMG):
+	@mkdir -p $(dir $@)
+	dd if=/dev/zero of=$@ bs=1M count=4 status=none
+	/usr/sbin/mkfs.ext2 -q -b 4096 -O filetype,^dir_index,^ext_attr -L MYOS_DISK -F $@
 
 # ---------- Kernel ----------
 
@@ -123,10 +135,10 @@ $(KERNEL_ELF): $(OBJS) linker.ld
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
-run: $(KERNEL_ELF)
+run: $(KERNEL_ELF) $(DISK_IMG)
 	$(QEMU) $(QEMU_FLAGS)
 
-debug: $(KERNEL_ELF)
+debug: $(KERNEL_ELF) $(DISK_IMG)
 	$(QEMU) $(QEMU_FLAGS) -s -S
 
 disasm: $(KERNEL_ELF)

@@ -1,20 +1,27 @@
 #include "ulib.h"
 
-#define SYS_openat      56
-#define SYS_close       57
-#define SYS_getdents64  61
-#define SYS_read        63
-#define SYS_write       64
-#define SYS_exit        93
-#define SYS_sched_yield 124
-#define SYS_getpid      172
-#define SYS_getppid     173
-#define SYS_brk         214
-#define SYS_munmap      215
-#define SYS_clone       220
-#define SYS_execve      221
-#define SYS_mmap        222
-#define SYS_wait4       260
+#define SYS_getcwd       17
+#define SYS_dup          23
+#define SYS_dup3         24
+#define SYS_chdir        49
+#define SYS_openat       56
+#define SYS_close        57
+#define SYS_pipe2        59
+#define SYS_getdents64   61
+#define SYS_read         63
+#define SYS_write        64
+#define SYS_exit         93
+#define SYS_sched_yield  124
+#define SYS_kill         129
+#define SYS_rt_sigaction 134
+#define SYS_getpid       172
+#define SYS_getppid      173
+#define SYS_brk          214
+#define SYS_munmap       215
+#define SYS_clone        220
+#define SYS_execve       221
+#define SYS_mmap         222
+#define SYS_wait4        260
 
 static inline int64_t syscall6(int64_t nr, int64_t arg0, int64_t arg1, int64_t arg2,
                                int64_t arg3, int64_t arg4, int64_t arg5) {
@@ -31,6 +38,35 @@ static inline int64_t syscall6(int64_t nr, int64_t arg0, int64_t arg1, int64_t a
                      : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7)
                      : "memory");
     return a0;
+}
+
+char *sys_getcwd(char *buf, size_t size) {
+    int64_t r = syscall6(SYS_getcwd, (int64_t)(uintptr_t)buf, (int64_t)size, 0, 0, 0, 0);
+    return (r < 0) ? (char *)0 : (char *)(uintptr_t)r;
+}
+
+int sys_chdir(const char *path) {
+    return (int)syscall6(SYS_chdir, (int64_t)(uintptr_t)path, 0, 0, 0, 0, 0);
+}
+
+int sys_dup(int oldfd) {
+    return (int)syscall6(SYS_dup, oldfd, 0, 0, 0, 0, 0);
+}
+
+int sys_dup3(int oldfd, int newfd, uint32_t flags) {
+    return (int)syscall6(SYS_dup3, oldfd, newfd, flags, 0, 0, 0);
+}
+
+int sys_pipe2(int pipefd[2], uint32_t flags) {
+    return (int)syscall6(SYS_pipe2, (int64_t)(uintptr_t)pipefd, flags, 0, 0, 0, 0);
+}
+
+int sys_kill(int pid, int sig) {
+    return (int)syscall6(SYS_kill, pid, sig, 0, 0, 0, 0);
+}
+
+int sys_sigaction(int sig, uint64_t handler) {
+    return (int)syscall6(SYS_rt_sigaction, sig, (int64_t)(uintptr_t)&handler, 0, 8, 0, 0);
 }
 
 int sys_openat(int dirfd, const char *path, uint32_t flags) {
@@ -110,6 +146,57 @@ int ustrcmp(const char *a, const char *b) {
         b++;
     }
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+int ustrncmp(const char *a, const char *b, size_t n) {
+    while (n-- > 0) {
+        if (*a != *b || *a == '\0') {
+            return (int)(unsigned char)*a - (int)(unsigned char)*b;
+        }
+        a++;
+        b++;
+    }
+    return 0;
+}
+
+const char *ustrchr(const char *s, char c) {
+    while (*s) {
+        if (*s == c) {
+            return s;
+        }
+        s++;
+    }
+    return (char *)0;
+}
+
+const char *ustrstr(const char *haystack, const char *needle) {
+    if (!needle[0]) {
+        return haystack;
+    }
+    size_t nlen = ustrlen(needle);
+    for (; *haystack; haystack++) {
+        if (ustrncmp(haystack, needle, nlen) == 0) {
+            return haystack;
+        }
+    }
+    return (const char *)0;
+}
+
+void *umemcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n--) {
+        *d++ = *s++;
+    }
+    return dst;
+}
+
+void *umemset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    while (n--) {
+        *d++ = (uint8_t)c;
+    }
+    return dst;
 }
 
 void uputs(const char *s) {

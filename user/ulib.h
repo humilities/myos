@@ -15,6 +15,16 @@ typedef int64_t ssize_t;
 #define O_RDONLY 0x0U
 #define O_WRONLY 0x1U
 #define O_RDWR   0x2U
+#define O_CREAT  0x40U
+#define O_TRUNC  0x200U
+#define O_APPEND 0x400U
+
+#define SIGINT  2
+#define SIGKILL 9
+#define SIGTERM 15
+#define SIGCHLD 17
+#define SIG_DFL 0UL
+#define SIG_IGN 1UL
 
 #define PROT_READ     0x1U
 #define PROT_WRITE    0x2U
@@ -37,12 +47,19 @@ struct linux_dirent64 {
 };
 
 /* Linux RISC-V 64 syscall wrappers */
+char *sys_getcwd(char *buf, size_t size);
+int sys_chdir(const char *path);
+int sys_dup(int oldfd);
+int sys_dup3(int oldfd, int newfd, uint32_t flags);
 int sys_openat(int dirfd, const char *path, uint32_t flags);
 int sys_close(int fd);
+int sys_pipe2(int pipefd[2], uint32_t flags);
 ssize_t sys_read(int fd, void *buf, size_t count);
 ssize_t sys_write(int fd, const void *buf, size_t count);
 ssize_t sys_getdents64(int fd, void *dirp, size_t count);
 void sys_exit(int code) __attribute__((noreturn));
+int sys_kill(int pid, int sig);
+int sys_sigaction(int sig, uint64_t handler);
 int sys_getpid(void);
 int sys_getppid(void);
 int sys_fork(void);
@@ -56,6 +73,11 @@ int sys_yield(void);
 /* Minimal C helpers */
 size_t ustrlen(const char *s);
 int ustrcmp(const char *a, const char *b);
+int ustrncmp(const char *a, const char *b, size_t n);
+const char *ustrchr(const char *s, char c);
+const char *ustrstr(const char *haystack, const char *needle);
+void *umemcpy(void *dst, const void *src, size_t n);
+void *umemset(void *dst, int c, size_t n);
 void uputs(const char *s);
 int uprintf(const char *fmt, ...);
 

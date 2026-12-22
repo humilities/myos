@@ -374,8 +374,9 @@ void vmm_init(const struct boot_mem_info *info) {
                       PTE_R | PTE_W);
     }
 
-    /* 3. Identity-map MMIO peripherals (UART0 and PLIC) */
+    /* 3. Identity-map MMIO peripherals (UART0, VirtIO-MMIO slots 0..7, and PLIC) */
     vmm_map_range(g_kernel_pgtbl, UART0_BASE, UART0_BASE, PAGE_SIZE, PTE_R | PTE_W);
+    vmm_map_range(g_kernel_pgtbl, 0x10001000UL, 0x10001000UL, 8UL * PAGE_SIZE, PTE_R | PTE_W);
     vmm_map_range(g_kernel_pgtbl, PLIC_BASE, PLIC_BASE, 0x00400000UL, PTE_R | PTE_W);
 
     /* 4. Activate Sv39 paging */
