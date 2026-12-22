@@ -26,42 +26,37 @@ Phase 0 的核心目标：
 
 ## 3. 整体架构与关键数据流
 
-```text
-+-------------------------------------------------------------------+
-|  QEMU virt 复位 (PC = 0x1000)                                     |
-|    └─> 内置 OpenSBI (M-Mode, 0x80000000 - 0x8005ffff, PMP 保护)   |
-|          ├─ 初始化硬件、构建 DTB (0x87e00000)                      |
-|          └─ mret 进入 S-Mode: PC = 0x80200000                     |
-|               a0 = hartid, a1 = dtb_addr                          |
-+-------------------------------------------------------------------+
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-|  src/boot/entry.S (_start)                                        |
-|    ├─ 清零 .bss 段 (_bss_start .. _bss_end)                       |
-|    ├─ 设置初始内核栈 sp = _stack_top (16 KiB, 16-byte 对齐)        |
-|    └─ 保持 a0=hartid, a1=dtb_addr，跳转至 kmain(hartid, dtb_addr) |
-+-------------------------------------------------------------------+
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-|  src/kernel/kmain.c (kmain)                                       |
-|    ├─ uart_init() -> MMIO 0x10000000 (8N1, FIFO, IER RX 使能)      |
-|    └─ print_banner() -> kprintf 输出内核段布局、SBI 版本与启动信息  |
-+-------------------------------------------------------------------+
+```mermaid
+flowchart TD
+    subgraph MMode["M-Mode (QEMU virt + OpenSBI)"]
+        R["CPU 复位 (PC = 0x1000)"] --> SBI["OpenSBI 固件 (0x80000000 - 0x8005ffff, PMP 保护)"]
+        SBI --> DTB["初始化硬件并构建 DTB (0x87e00000)"]
+        DTB --> MRET["mret 跳转至 S-Mode: PC = 0x80200000 (a0 = hartid, a1 = dtb_addr)"]
+    end
+
+    subgraph Entry["S-Mode 启动入口 (src/boot/entry.S)"]
+        MRET --> BSS["清零 .bss 段 (_bss_start .. _bss_end)"]
+        BSS --> STK["设置初始内核栈 sp = _stack_top (16 KiB, 16-byte 对齐)"]
+        STK --> CALL["保留 a0=hartid, a1=dtb_addr，调用 kmain"]
+    end
+
+    subgraph Kernel["内核初始化 (src/kernel/kmain.c)"]
+        CALL --> UART["uart_init() -> NS16550A MMIO 0x10000000 (8N1, FIFO, RX IRQ)"]
+        UART --> BANNER["print_banner() -> kprintf 输出段布局、SBI 版本与启动信息"]
+    end
 ```
 
 内核物理内存布局（`linker.ld`）：
 
-```text
-0x80000000  [ OpenSBI M-Mode 固件 (PMP 保护，内核不可访问) ]
-0x80200000  [ .text   (4K 对齐, _text_start .. _text_end, KEEP .text.entry) ]
-            [ .rodata (4K 对齐, _rodata_start .. _rodata_end) ]
-            [ .data   (4K 对齐, _data_start .. _data_end) ]
-            [ .bss    (4K 对齐, NOLOAD, _bss_start .. _bss_end) ]
-            [ .stack  (4K 对齐, 16 KiB boot stack, _stack_bottom .. _stack_top) ]
-_kernel_end [ 4K 对齐，后续由 PMM 元数据与空闲页接管 ]
-```
+| 物理地址 | 段 / 区域 | 对齐与属性 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `0x80000000 - 0x8005ffff` | OpenSBI 固件 | M-Mode, PMP 保护 | 内核不可访问 |
+| `0x80200000` (`_text_start .. _text_end`) | `.text` | 4 KiB 对齐, `KEEP .text.entry` | 内核入口与代码（Phase 2 映射 R+X） |
+| `_rodata_start .. _rodata_end` | `.rodata` | 4 KiB 对齐 | 只读常量与字符串（Phase 2 映射 R） |
+| `_data_start .. _data_end` | `.data` | 4 KiB 对齐 | 已初始化全局变量（Phase 2 映射 R+W） |
+| `_bss_start .. _bss_end` | `.bss` | 4 KiB 对齐, `NOLOAD` | 未初始化变量（启动时清零） |
+| `_stack_bottom .. _stack_top` | `.stack` | 4 KiB 对齐, `NOLOAD` | 16 KiB 初始启动内核栈 |
+| `_kernel_end` 起 | 空闲物理内存 | 4 KiB 对齐 | 由 PMM 元数据与空闲页分配器接管 |
 
 ---
 

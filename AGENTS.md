@@ -19,7 +19,7 @@ description: MyOS (riscv64) development invariants, self-built SOTA philosophy, 
 1. 新增 `docs/phaseN.md`，必须包含以下 6 个章节：
    - 我们为什么要做这个 Phase（Motivation）
    - 为什么这样设计（Design Rationale & 权衡对比）
-   - 整体架构与关键数据流（ASCII 架构图 / 内存布局 / 状态机）
+   - 整体架构与关键数据流（**严禁使用 ASCII 文本字符画/框图**；架构、数据流、时序与状态机必须使用 **Mermaid 矢量图** `flowchart` / `sequenceDiagram` / `stateDiagram-v2`，节点标签含特殊字符时加双引号且不使用 HTML 标签；内存/栈/磁盘布局使用结构化 **Markdown 表格**）
    - 核心代码实现拆解（精确文件路径、结构体、函数、不变量）
    - 运用了哪些现代先进思想
    - 踩过的坑与验证方式（真实 Bug 根因与 QEMU / `e2fsck` 验证结论）

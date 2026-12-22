@@ -27,46 +27,27 @@
 
 ### Copy-on-Write (CoW) `fork()` 生命周期
 
-```text
-fork() -> vmm_clone_user_pagetable(parent_pt)
-  ├─ 对每个可写用户页 (PTE_W):
-  │    清除 PTE_W, 置位 PTE_COW (bit 8)
-  │    父/子页表同时映射同一 PA
-  │    pmm_ref_inc(pa)  (refcnt: 1 -> 2)
-  └─ 执行 sfence.vma 刷新 TLB
-
-任意一方写入该页 -> Store/AMO Page Fault (scause = 15)
-  └─ vmm_handle_cow_fault(pt, va)
-       ├─ 若 refcnt == 1 (另一方已释放/先拷贝):
-       │    直接清 PTE_COW、恢复 PTE_W，零拷贝原地升级！
-       └─ 若 refcnt > 1:
-            pmm_alloc_page() 分配新页 -> memcpy 4 KiB
-            更新 PTE 指向新页 (清 PTE_COW, 置 PTE_W)
-            pmm_free_page(old_pa) (old refcnt: 2 -> 1)
-            vmm_flush_tlb_page(va)
+```mermaid
+flowchart TD
+    FORK["fork() -> vmm_clone_user_pagetable(parent_pt)"] --> DOWN["可写用户页清 PTE_W, 置 PTE_COW (bit 8); 父子共享同一 PA 并 pmm_ref_inc(pa)"]
+    DOWN --> SF["sfence.vma 刷新 TLB"]
+    SF --> WR["任意一方写入该页 -> Store/AMO Page Fault (scause = 15)"]
+    WR --> CHK{"pmm_page_ref_get(old_pa) == 1?"}
+    CHK -- "是 (独占)" --> PROMO["零拷贝原地升级: 清 PTE_COW, 恢复 PTE_W"]
+    CHK -- "否 (共享 > 1)" --> COPY["pmm_alloc_page() 分配新页 -> memcpy 4 KiB -> 更新 PTE -> pmm_free_page(old_pa)"]
+    PROMO --> FLUSH["vmm_flush_tlb_page(va)"]
+    COPY --> FLUSH
 ```
 
 ### Linux 16 字节对齐初始用户栈布局（`elf_setup_user_stack`）
 
-```text
-高地址 USER_STACK_TOP (0x7F000000)
-+------------------------------------+
-| 16B 随机种子 (AT_RANDOM 指向此处)   |
-| AT_EXECFN 可执行文件路径字符串      |
-| envp[] 字符串内容 / argv[] 字符串   |
-+------------------------------------+
-| auxv[]: AT_PHDR, AT_PHENT, AT_PHNUM|
-|   AT_PAGESZ, AT_ENTRY, AT_HWCAP,   |
-|   AT_CLKTCK, AT_RANDOM, AT_EXECFN, |
-|   ..., AT_NULL                     |
-| NULL                               |
-| envp[0..N-1] 指针数组              |
-| NULL                               |
-| argv[0..argc-1] 指针数组           |
-| argc (uint64_t)                    |  <-- 初始 sp (严格 16 字节对齐!)
-+------------------------------------+
-低地址 (向下按需生长至 USER_STACK_MAX_SIZE = 1 MiB)
-```
+| 栈位置（高地址 → 低地址） | 内容 | 说明 |
+| :--- | :--- | :--- |
+| `USER_STACK_TOP (0x7F000000)` | 16B 随机种子 | `AT_RANDOM` 指向此处 |
+| 字符串区 | `AT_EXECFN`、`envp[]`、`argv[]` 字符串 | 按字节打包存放 |
+| 辅助向量区 | `auxv[]` | `AT_PHDR`、`AT_PHENT`、`AT_PHNUM`、`AT_PAGESZ`、`AT_ENTRY`、`AT_HWCAP`、`AT_CLKTCK`、`AT_RANDOM`、`AT_EXECFN`、`AT_NULL` |
+| 指针区 | `NULL`、`envp[0..N-1]`、`NULL`、`argv[0..argc-1]` | 与 Linux RISC-V64 ABI 严格一致 |
+| 初始 `sp`（低地址） | `argc (uint64_t)` | 严格 **16 字节对齐**；向下按需生长至 `USER_STACK_MAX_SIZE = 1 MiB` |
 
 ---
 

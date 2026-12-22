@@ -27,38 +27,34 @@
 
 ### 用户态系统调用全链路
 
-```text
-用户态 (U-Mode, satp = user_pgtbl, sscratch = kstack_top)
-  └─ ecall (a7 = syscall_nr, a0..a5 = args)
-       |
-       v
-trap_vector (trap_entry.S)
-  ├─ csrrw sp, sscratch, sp  -> sp = kstack_top, sscratch = user_sp
-  ├─ 保存 288B trap_frame (原 user_sp 存入 tf->sp, sscratch 清 0)
-  └─ trap_handler(tf)
-       ├─ tf->sepc += 4 (跳过 ecall 指令)
-       ├─ csr_set(sstatus, SSTATUS_SIE)  (允许阻塞系统调用期间响应时钟/UART中断!)
-       ├─ syscall_dispatch(tf)
-       │    ├─ copy_from_user / copy_to_user / copy_str_from_user
-       │    └─ VFS / 进程 / 内存子系统
-       ├─ csr_clear(sstatus, SSTATUS_SIE)
-       └─ 返回前检查 pending signals -> trap_return:
-            ├─ sscratch = sp + 288 (重新停放 kstack_top)
-            ├─ 恢复 user_sp -> sret 回到 U-Mode!
+```mermaid
+sequenceDiagram
+    participant U as U-Mode 进程 (sscratch=kstack_top)
+    participant ASM as trap_entry.S
+    participant T as trap_handler(tf)
+    participant S as syscall_dispatch(tf)
+
+    U->>ASM: ecall (a7=syscall_nr, a0..a5=args)
+    ASM->>ASM: csrrw sp, sscratch, sp (切换至内核栈)
+    ASM->>T: 保存 288B trap_frame, 清 sscratch=0
+    T->>T: tf->sepc += 4 并开启 SSTATUS_SIE
+    T->>S: 分发系统调用 (copy_from_user / copy_to_user)
+    S-->>T: 返回值写入 tf->a0
+    T->>T: 关 SSTATUS_SIE, 检查 pending signals
+    T->>ASM: trap_return: 重新停放 kstack_top 到 sscratch
+    ASM-->>U: 恢复 user_sp 并 sret 返回 U-Mode
 ```
 
 ### 每进程 Sv39 用户空间布局
 
-```text
-0x7FFFFFFF  [ USER_ADDR_MAX (L2[0..1] 边界) ]
-0x7F000000  [ USER_STACK_TOP (初始 4 页 = 16 KiB，Phase 6 支持按需扩至 1 MiB) ]
-            ...
-0x40000000  [ USER_MMAP_BASE (匿名/文件 mmap 向上生长) ]
-            ...
-brk_cur     [ 堆区 (sys_brk 动态伸缩) ]
-0x00010000+ [ ELF64 PT_LOAD 段 (.text R+X / .rodata R / .data+.bss R+W) ]
-0x00000000  [ 未映射空指针保护页 (NULL deref 立即 Page Fault) ]
-```
+| 虚拟地址范围 | 区域 | 权限 / 标志 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `0x7FFFFFFF` | `USER_ADDR_MAX` | 边界 | 限制在 L2 表项 `[0..1]`（`< 2 GiB`） |
+| `0x7F000000` 向下 | 用户栈 (`USER_STACK_TOP`) | `U + R + W` | 初始 16 KiB（Phase 6 按需扩至 1 MiB） |
+| `0x40000000` 向上 | `USER_MMAP_BASE` | 按 `prot` 设定 | 匿名 / 文件 `mmap` 映射区 |
+| `brk_start .. brk_cur` | 用户堆区 | `U + R + W` | `sys_brk` 动态伸缩 |
+| `0x00010000+` | ELF64 `PT_LOAD` 段 | `.text` R+X / `.rodata` R / `.data+.bss` R+W | 可执行代码与数据段 |
+| `0x00000000` | 空指针保护页 | 未映射 | `NULL` 解引用立即触发缺页 |
 
 ---
 

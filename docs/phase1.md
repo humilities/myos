@@ -20,31 +20,23 @@
 
 ## 3. 整体架构与关键数据流
 
-```text
-                    异步中断 (scause[63] = 1) / 同步异常 (scause[63] = 0)
-                                        |
-                                        v
-                     [硬件自动置 sepc / scause / stval / sstatus.SPP]
-                                        |
-                                        v
-                         stvec -> trap_vector (trap_entry.S)
-                           ├─ 分配 288B trap_frame (sp -= 288)
-                           ├─ 保存 x1..x31 + sstatus/sepc/stval/scause
-                           └─ mv a0, sp; call trap_handler(tf)
-                                        |
-                +-----------------------+-----------------------+
-                |                                               |
-                v                                               v
-        is_irq == 1 (中断)                              is_irq == 0 (异常)
-         ├─ IRQ_S_TIMER (5): g_ticks++                   ├─ EXC_BREAKPOINT (3):
-         │   └─ sbi_set_timer(rdtime()+INTERVAL)         │   识别 2B/4B 指令长度并 sepc += len
-         ├─ IRQ_S_EXT (9): plic_claim(hartid)            └─ 其他未处理异常:
-         │   └─ UART0_IRQ (10) -> uart_handle_irq()          dump_trap_frame() + panic()
-         │   └─ plic_complete(hartid, irq)
-         └─ IRQ_S_SOFT (1): clear sip.SSIE
-                                        |
-                                        v
-                         trap_return: 恢复寄存器与 CSR -> sret
+```mermaid
+flowchart TD
+    TRIG["异步中断 (scause bit 63 = 1) 或同步异常 (bit 63 = 0)"] --> HW["硬件置位 sepc / scause / stval / sstatus.SPP"]
+    HW --> VEC["stvec -> trap_vector (trap_entry.S): 分配 288B trap_frame 并保存 x1..x31 与 CSR"]
+    VEC --> DISP{"trap_handler(tf): 检查 is_irq"}
+
+    DISP -- "is_irq = 1 (中断)" --> IRQ_T["IRQ_S_TIMER (5): g_ticks++ 并 sbi_set_timer 重装"]
+    DISP -- "is_irq = 1 (中断)" --> IRQ_E["IRQ_S_EXT (9): plic_claim -> UART0_IRQ(10) -> uart_handle_irq -> plic_complete"]
+    DISP -- "is_irq = 1 (中断)" --> IRQ_S["IRQ_S_SOFT (1): 清除 sip.SSIE"]
+
+    DISP -- "is_irq = 0 (异常)" --> EXC_B["EXC_BREAKPOINT (3): 识别 2B/4B 指令长度，sepc += len"]
+    DISP -- "is_irq = 0 (异常)" --> EXC_F["其他未处理异常: dump_trap_frame() + panic()"]
+
+    IRQ_T --> RET["trap_return: 恢复寄存器与 CSR -> sret"]
+    IRQ_E --> RET
+    IRQ_S --> RET
+    EXC_B --> RET
 ```
 
 ---

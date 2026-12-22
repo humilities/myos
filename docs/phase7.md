@@ -25,31 +25,35 @@
 
 ### TTY 与多路复用数据流
 
-```text
-  QEMU 终端按键 -> NS16550A RBR -> PLIC IRQ 10 -> uart_handle_irq()
-                                                       |
-                            +--------------------------+--------------------------+
-                            | tty_is_attached() == true                           | false (kconsole)
-                            v                                                     v
-                     tty_rx_bytes()                                          g_rx_buf (2048B)
-               [Line Discipline 状态机]                                           |
-          ├─ ISIG: ^C -> flush + task_kill_pgrp(SIGINT)                           v
-          ├─ ICANON: VERASE/VKILL/VWERASE/VEOF(^D)/\n -> cooked_buf        tty_kconsole_getc()
-          └─ RAW: 字节直入 cooked_buf (按 VMIN/VTIME 读取)
-                            |
-                            +--> task_wakeup(&rx_chan) + poll_notify() (g_poll_seq++)
-                            v
-                 [tty_read() / do_poll(): ppoll & pselect6]
+```mermaid
+flowchart TD
+    HW["QEMU 终端按键 -> NS16550A RBR -> PLIC IRQ 10 -> uart_handle_irq()"] --> ATT{"tty_is_attached()?"}
+
+    subgraph Attached["已附着用户态 TTY"]
+        ATT -- "true" --> RX["tty_rx_bytes() -> Line Discipline 状态机"]
+        RX --> ISIG["ISIG: ^C 清缓冲并 task_kill_pgrp(SIGINT)"]
+        RX --> ICANON["ICANON: VERASE / VKILL / VWERASE / VEOF(^D) / 换行 -> cooked_buf"]
+        RX --> RAW["RAW: 字节直入 cooked_buf (按 VMIN/VTIME 读取)"]
+        ISIG --> WAKE["task_wakeup(&rx_chan) + poll_notify() (g_poll_seq++)"]
+        ICANON --> WAKE
+        RAW --> WAKE
+        WAKE --> IO["tty_read() / do_poll(): ppoll & pselect6"]
+    end
+
+    subgraph KCon["内核调试控制台"]
+        ATT -- "false" --> BUF["g_rx_buf (2048B)"] --> GETC["tty_kconsole_getc()"]
+    end
 ```
 
 ### 严格单向锁序（零死锁保障）
 
-```text
-uart_handle_irq() 不持有 g_uart_rx_lock 调用 tty_rx_bytes()
-    => 锁序永远是: g_tty.lock -> g_uart_rx_lock -> g_sched_lock (绝不反向!)
-poll_notify() 递增 g_poll_seq 并释放 g_poll_lock 后再调 task_wakeup()
-    => 与 poll_sleep_until() 配合实现零丢失唤醒！
+```mermaid
+flowchart LR
+    L1["g_tty.lock"] --> L2["g_uart_rx_lock"] --> L3["g_sched_lock"]
+    PN["poll_notify(): g_poll_seq++ 并释放 g_poll_lock 后再调 task_wakeup()"] -. "配合 poll_sleep_until()" .-> Z["零丢失唤醒"]
 ```
+
+> `uart_handle_irq()` 不持有 `g_uart_rx_lock` 调用 `tty_rx_bytes()`，确保锁序严格单向、绝不反向。
 
 ---
 

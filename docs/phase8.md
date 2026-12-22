@@ -29,55 +29,43 @@
 
 ### 多核 HSM 启动流程（支持任意 Boot Hart）
 
-```text
-Boot Hart (如 hart 0/1/3)
-  ├─ cpu_init_boot(boot_hartid) -> 初始化 g_cpus[0], 设置 tp = &g_cpus[0]
-  ├─ dtb_parse()                -> 解析 /cpus/cpu@* 获取全部 hart_ids & riscv,isa
-  ├─ sched_init()               -> 初始化 g_idle_tasks[0]
-  └─ smp_boot_secondaries()
-       ├─ 对每个非 Boot Hart (idx = 1..3):
-       │    ├─ pmm_alloc_pages(2) 分配 8 KiB 从核栈
-       │    ├─ sched_init_cpu_idle(idx, stack, 8K)
-       │    ├─ 填写 g_boot_args[idx] = { stack_top, kernel_satp, &g_cpus[idx] }
-       │    └─ sbi_hart_start(hartid, secondary_entry, &g_boot_args[idx])
-       └─ 等待所有从核置位 g_cpus[idx].online = true
+```mermaid
+sequenceDiagram
+    participant B as Boot Hart (如 hart 0/1/3)
+    participant H as OpenSBI HSM (M-Mode)
+    participant S as Secondary Hart (smp_entry.S)
 
-Secondary Hart (smp_entry.S -> smp_secondary_main)
-  ├─ 关中断 -> 加载 sp / satp / tp -> sfence.vma
-  ├─ trap_init_hart() / plic_init_hart(hartid) / sie |= SEIE|SSIE / timer_init_hart()
-  ├─ __sync_synchronize(); c->online = true;
-  └─ 开中断 -> sched_idle_loop() (无任务时 wfi，被 IPI / Timer 唤醒)
+    B->>B: cpu_init_boot() -> dtb_parse(/cpus/cpu@*) -> sched_init()
+    loop 对每个非 Boot Hart (idx = 1..3)
+        B->>B: pmm_alloc_pages(2) + sched_init_cpu_idle(idx) + 填充 g_boot_args[idx]
+        B->>H: sbi_hart_start(hartid, secondary_entry, &g_boot_args[idx])
+        H->>S: 拉入 S-Mode (a0=hartid, a1=&g_boot_args[idx])
+        S->>S: 关中断, 加载 sp / satp / tp, sfence.vma
+        S->>S: trap_init_hart() / plic_init_hart() / timer_init_hart() / sie |= SEIE|SSIE
+        S-->>B: 内存屏障后置位 g_cpus[idx].online = true
+        S->>S: 开中断 -> 进入 sched_idle_loop() (无任务时 wfi)
+    end
 ```
 
 ### 跨核迁移安全的双态 `tp` 不变量（`trap_entry.S`）
 
-```text
-[U-Mode]  tp = 用户态 TLS,  tf->kernel_tp(280) = 上次所在 CPU 的 struct cpu*
-    |
-    |-- trap_vector (SPP==0):
-    |     sd tp, 24(sp)        (保存用户 TLS)
-    |     ld tp, 280(sp)       (恢复当前 CPU 的 kernel struct cpu*)
-    v
-[S-Mode]  tp = 当前 CPU struct cpu*
-    |     (若期间发生阻塞/抢占并迁移到 CPU B: switch_to 不动 tp，返回时仍在 CPU B!)
-    |-- .Lret_to_kernel (SPP==1):
-    |     【故意不执行 ld tp, 24(sp)】 -> 保护 CPU B 的 tp 不被 CPU A 覆盖!
-    |
-    |-- trap_return to U-Mode (SPP==0):
-          sd tp, 280(sp)       (写入“当前”CPU B 的 tp，迁移安全!)
-          ld tp, 24(sp)        (恢复用户 TLS)
-          sret
+```mermaid
+flowchart TD
+    U["U-Mode: tp = 用户 TLS, tf->kernel_tp(280) = 上次 CPU 的 struct cpu*"] --> TE["trap_vector (SPP==0): sd tp, 24(sp) 保存 TLS; ld tp, 280(sp) 恢复内核 tp"]
+    TE --> S["S-Mode: tp = 当前 CPU struct cpu* (若迁移至 CPU B, switch_to 不动 tp)"]
+    S --> RET{"返回目标特权级?"}
+    RET -- "SPP==1 (.Lret_to_kernel)" --> RK["故意不执行 ld tp, 24(sp) -> 保护 CPU B 的 tp"]
+    RET -- "SPP==0 (返回 U-Mode)" --> RU["sd tp, 280(sp) 存当前 CPU B 的 tp; ld tp, 24(sp) 恢复 TLS -> sret"]
 ```
 
 ### 远程 TLB Shootdown 与 Resched IPI
 
-```text
-  enqueue_task / task_wakeup / task_kill ──> smp_send_resched_ipi_others()
-                                                └─ SBI_EXT_IPI (fid=0) -> 唤醒 wfi 从核
-
-  CoW / mprotect / unmap / brk / execve  ──> vmm_flush_tlb_page / _all
-                                                ├─ 本地 sfence.vma
-                                                └─ SBI_EXT_RFNC (fid=1) -> 远程核同步失效 TLB
+```mermaid
+flowchart LR
+    W["enqueue_task / task_wakeup / task_kill"] --> IPI["smp_send_resched_ipi_others()"] --> SIPI["SBI_EXT_IPI (fid=0): 唤醒 wfi 从核"]
+    V["CoW / mprotect / unmap / brk / execve"] --> TLB["vmm_flush_tlb_page / _all"]
+    TLB --> LOC["本地 sfence.vma"]
+    TLB --> REM["SBI_EXT_RFNC (fid=1): 远程核同步失效 TLB"]
 ```
 
 ---

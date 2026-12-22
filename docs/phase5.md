@@ -25,37 +25,46 @@ Phase 4 跑通了孤立的用户态程序，但还缺少真实 Unix 系统的三
 
 ### VirtIO-Blk MMIO v2 一次扇区读写的 3-描述符请求链
 
-```text
-  CPU / virtio_blk.c                          QEMU VirtIO-Blk 设备 (0x10001000)
-  +---------------------------+               +------------------------------+
-  | desc[0]: virtio_blk_req   | -- NEXT -->   | 读取 type (IN/OUT) + sector  |
-  | desc[1]: 512B data buf    | -- NEXT -->   | DMA 读/写扇区载荷            |
-  | desc[2]: 1B status byte   |  (WRITE)      | 写入完成状态 (0 = OK)        |
-  +---------------------------+               +------------------------------+
-        |                                                    ^
-        +-- 写入 avail.ring[idx], __sync_synchronize()       |
-        +-- avail.idx++, 写 VIRTIO_MMIO_QUEUE_NOTIFY --------+
-        +-- 轮询 used.idx 前进，校验 status == 0
+```mermaid
+flowchart LR
+    D0["desc[0]: virtio_blk_req (type, sector)"] -- "NEXT" --> D1["desc[1]: 512B 数据缓冲"]
+    D1 -- "NEXT" --> D2["desc[2]: 1B status (WRITE)"]
+```
+
+```mermaid
+sequenceDiagram
+    participant DRV as virtio_blk.c (CPU)
+    participant DEV as QEMU VirtIO-Blk (0x10001000)
+
+    DRV->>DRV: 组装 desc[0..2] 并写入 avail.ring[idx]
+    DRV->>DRV: __sync_synchronize() + avail.idx++
+    DRV->>DEV: 写 VIRTIO_MMIO_QUEUE_NOTIFY
+    DEV->>DEV: 读取请求头、DMA 传输 512B 扇区
+    DEV-->>DRV: 写入 status=0 并推进 used.idx
+    DRV->>DRV: 轮询 used.idx 前进并校验 status == 0
 ```
 
 ### POSIX 管道数据流（`cmd1 | cmd2`）
 
-```text
-[子进程1: cmd1]  fd=1 (dup3) --> pipe->w_vn --+
-                                              |  1 KiB 环形缓冲 + spinlock
-                                              |  read_chan / write_chan
-[子进程2: cmd2]  fd=0 (dup3) <-- pipe->r_vn --+  readers / writers 引用计数
-  * 关键规则: 父进程必须关闭管道两端，否则 cmd2 永远等不到 writers==0 的 EOF！
+```mermaid
+flowchart LR
+    C1["子进程 1: cmd1 (fd=1 dup3)"] --> W["pipe->w_vn"]
+    W --> BUF["1 KiB 环形缓冲 (spinlock, read_chan / write_chan, readers / writers 引用计数)"]
+    BUF --> R["pipe->r_vn"]
+    R --> C2["子进程 2: cmd2 (fd=0 dup3)"]
 ```
+
+> 关键规则：父进程必须关闭管道两端，否则 `cmd2` 永远等不到 `writers == 0` 触发的 EOF。
 
 ### Ext2 磁盘布局（4 MiB, 4 KiB block, 1024 blocks, 1024 inodes）
 
-```text
-Block 0: [ Superblock (偏移 1024B, 魔数 0xEF53) ]
-Block 1: [ Block Group Descriptor Table ]
-         [ Block Bitmap | Inode Bitmap | Inode Table (256B/inode) ]
-         [ 数据块区: 根目录项 (EXT2_ROOT_INO=2) + 文件直接块(0..11) + 一级间接块(12) ]
-```
+| 区域 | 位置 / 规格 | 说明 |
+| :--- | :--- | :--- |
+| Superblock | Block 0（偏移 `1024B`） | 魔数 `0xEF53`，记录块大小/数量/inode 数 |
+| Block Group Descriptor | Block 1 | 定位块位图、inode 位图与 inode 表 |
+| Block / Inode Bitmap | 组描述符指定块 | 追踪空闲数据块与空闲 inode |
+| Inode Table | 每项 `256B` | 文件元信息、12 个直接块 `[0..11]` 与一级间接块 `[12]` |
+| 数据块区 | 根目录 (`EXT2_ROOT_INO = 2`) 起 | 目录项与文件实际数据块 |
 
 ---
 

@@ -27,36 +27,28 @@
 
 ### 任务状态机
 
-```text
-                kthread_create / user_spawn / task_fork
-                                  |
-                                  v
-                            [TASK_RUNNABLE]
-                              |         ^
-               schedule_locked|         | 时间片耗尽 / sched_yield()
-                              v         |
-                            [TASK_RUNNING]
-                           /              \
-       task_sleep()       /                \ task_exit()
-       task_sleep_ticks()/                  \
-                        v                    v
-                [TASK_SLEEPING]         [TASK_ZOMBIE]
-                        |                    |
-           task_wakeup()|                    | task_wait() / sched_reap_orphans()
-           或 wake_tick |                    v
-                        +-> [TASK_RUNNABLE]  释放内核栈/页表/task_struct
+```mermaid
+stateDiagram-v2
+    [*] --> TASK_RUNNABLE : kthread_create / user_spawn / task_fork
+    TASK_RUNNABLE --> TASK_RUNNING : schedule_locked
+    TASK_RUNNING --> TASK_RUNNABLE : 时间片耗尽 / sched_yield
+    TASK_RUNNING --> TASK_SLEEPING : task_sleep / task_sleep_ticks
+    TASK_SLEEPING --> TASK_RUNNABLE : task_wakeup / wake_tick 到期
+    TASK_RUNNING --> TASK_ZOMBIE : task_exit
+    TASK_ZOMBIE --> [*] : task_wait / sched_reap_orphans
 ```
 
 ### `switch_to` 栈切换视角
 
-```text
-任务 A 内核栈                                 任务 B 内核栈
-+---------------------+                      +---------------------+
-| trap_frame / locals |                      | kthread_bootstrap / |
-| schedule_locked     |                      | 上次 switch_to 返回点 |
-+---------------------+  -- switch_to -->    +---------------------+
-prev->context.sp, ra                         next->context.sp, ra
-                                             (ret 后直接跳入 B 的 ra!)
+```mermaid
+sequenceDiagram
+    participant A as 任务 A 内核栈
+    participant SW as switch_to(prev, next)
+    participant B as 任务 B 内核栈
+
+    A->>SW: 保存 ra, sp, s0..s11 到 prev->context
+    SW->>B: 从 next->context 恢复 ra, sp, s0..s11
+    B-->>B: ret 直接跳入任务 B 的 ra (如 kthread_bootstrap 或上次返回点)
 ```
 
 ---
