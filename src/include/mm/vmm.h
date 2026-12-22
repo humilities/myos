@@ -38,6 +38,7 @@ void vmm_map_page(pagetable_t pt, uintptr_t va, uintptr_t pa, uint64_t flags);
 void vmm_map_range(pagetable_t pt, uintptr_t va, uintptr_t pa, size_t size, uint64_t flags);
 void vmm_unmap_page(pagetable_t pt, uintptr_t va);
 uintptr_t vmm_translate(pagetable_t pt, uintptr_t va);
+void vmm_flush_tlb_local_all(void);
 void vmm_flush_tlb_all(void);
 void vmm_flush_tlb_page(uintptr_t va);
 

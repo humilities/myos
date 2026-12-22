@@ -1,4 +1,5 @@
 #include "fs/vfs.h"
+#include "arch/riscv64/cpu.h"
 #include "arch/riscv64/trap.h"
 #include "drivers/tty.h"
 #include "lib/spinlock.h"
@@ -146,10 +147,23 @@ static ssize_t proc_meminfo_read(struct vnode *vn, size_t offset, void *buf, siz
     return slice_read(tmp, sb.len, offset, buf, count);
 }
 
+static ssize_t proc_cpuinfo_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char *tmp = (char *)kmalloc(2048);
+    if (!tmp) {
+        return -1;
+    }
+    size_t len = smp_format_cpuinfo(tmp, 2048);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
+}
+
 static const struct vnode_ops g_proc_version_ops = { .read = proc_version_read };
 static const struct vnode_ops g_proc_uptime_ops  = { .read = proc_uptime_read };
 static const struct vnode_ops g_proc_meminfo_ops = { .read = proc_meminfo_read };
 static const struct vnode_ops g_proc_tasks_ops   = { .read = proc_tasks_read };
+static const struct vnode_ops g_proc_cpuinfo_ops = { .read = proc_cpuinfo_read };
 
 /* ---------- Writable /tmp (tmpfs) ---------- */
 
@@ -159,24 +173,32 @@ struct tmpfs_data {
 };
 
 static ssize_t tmpfs_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    spin_lock(&g_vfs_lock);
     struct tmpfs_data *td = (struct tmpfs_data *)vn->priv;
     if (!td || !td->data || offset >= vn->size || count == 0) {
+        spin_unlock(&g_vfs_lock);
         return 0;
     }
-    return slice_read((const char *)td->data, vn->size, offset, buf, count);
+    ssize_t n = slice_read((const char *)td->data, vn->size, offset, buf, count);
+    spin_unlock(&g_vfs_lock);
+    return n;
 }
 
 static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, size_t count) {
+    spin_lock(&g_vfs_lock);
     struct tmpfs_data *td = (struct tmpfs_data *)vn->priv;
     if (!td) {
+        spin_unlock(&g_vfs_lock);
         return -1;
     }
     if (count == 0) {
+        spin_unlock(&g_vfs_lock);
         return 0;
     }
 
     size_t end = offset + count;
     if (end < offset) {
+        spin_unlock(&g_vfs_lock);
         return -1;
     }
     if (end > td->cap) {
@@ -186,6 +208,7 @@ static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, siz
         }
         uint8_t *new_buf = (uint8_t *)krealloc(td->data, new_cap);
         if (!new_buf) {
+            spin_unlock(&g_vfs_lock);
             return -1;
         }
         td->data = new_buf;
@@ -198,11 +221,14 @@ static ssize_t tmpfs_write(struct vnode *vn, size_t offset, const void *buf, siz
     if (end > vn->size) {
         vn->size = end;
     }
+    spin_unlock(&g_vfs_lock);
     return (ssize_t)count;
 }
 
 static int tmpfs_truncate(struct vnode *vn) {
+    spin_lock(&g_vfs_lock);
     vn->size = 0;
+    spin_unlock(&g_vfs_lock);
     return 0;
 }
 
@@ -410,6 +436,7 @@ void vfs_init(void) {
     vfs_add_file("/proc/uptime",  VNODE_FILE, &g_proc_uptime_ops,  NULL, 0);
     vfs_add_file("/proc/meminfo", VNODE_FILE, &g_proc_meminfo_ops, NULL, 0);
     vfs_add_file("/proc/tasks",   VNODE_FILE, &g_proc_tasks_ops,   NULL, 0);
+    vfs_add_file("/proc/cpuinfo", VNODE_FILE, &g_proc_cpuinfo_ops, NULL, 0);
 }
 
 int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size) {
@@ -799,8 +826,10 @@ int vfs_ftruncate(struct vnode *vn, size_t length) {
         return -1;
     }
     if (vn->ops == &g_tmpfs_file_ops) {
+        spin_lock(&g_vfs_lock);
         struct tmpfs_data *td = (struct tmpfs_data *)vn->priv;
         if (!td) {
+            spin_unlock(&g_vfs_lock);
             return -1;
         }
         if (length > td->cap) {
@@ -810,6 +839,7 @@ int vfs_ftruncate(struct vnode *vn, size_t length) {
             }
             uint8_t *new_buf = (uint8_t *)krealloc(td->data, new_cap);
             if (!new_buf) {
+                spin_unlock(&g_vfs_lock);
                 return -1;
             }
             td->data = new_buf;
@@ -819,6 +849,7 @@ int vfs_ftruncate(struct vnode *vn, size_t length) {
             memset(td->data + vn->size, 0, length - vn->size);
         }
         vn->size = length;
+        spin_unlock(&g_vfs_lock);
         return 0;
     }
     if (length == 0 && vn->ops && vn->ops->truncate) {

@@ -38,6 +38,36 @@ void sbi_set_timer(uint64_t stime_value) {
     }
 }
 
+long sbi_send_ipi(uint64_t hart_mask, uint64_t hart_mask_base) {
+    struct sbiret ret = sbi_ecall(SBI_EXT_IPI, 0, hart_mask, hart_mask_base, 0, 0, 0, 0);
+    return ret.error;
+}
+
+long sbi_remote_fence_i(uint64_t hart_mask, uint64_t hart_mask_base) {
+    struct sbiret ret = sbi_ecall(SBI_EXT_RFNC, 0, hart_mask, hart_mask_base, 0, 0, 0, 0);
+    return ret.error;
+}
+
+long sbi_remote_sfence_vma(uint64_t hart_mask, uint64_t hart_mask_base,
+                           uintptr_t start_addr, size_t size) {
+    struct sbiret ret = sbi_ecall(SBI_EXT_RFNC, 1, hart_mask, hart_mask_base,
+                                  (uint64_t)start_addr, (uint64_t)size, 0, 0);
+    return ret.error;
+}
+
+long sbi_hart_start(uint64_t hartid, uintptr_t start_addr, uint64_t opaque) {
+    struct sbiret ret = sbi_ecall(SBI_EXT_HSM, 0, hartid, (uint64_t)start_addr, opaque, 0, 0, 0);
+    return ret.error;
+}
+
+long sbi_hart_get_status(uint64_t hartid) {
+    struct sbiret ret = sbi_ecall(SBI_EXT_HSM, 2, hartid, 0, 0, 0, 0, 0);
+    if (ret.error != SBI_SUCCESS) {
+        return ret.error;
+    }
+    return ret.value;
+}
+
 void sbi_shutdown(void) {
     sbi_ecall(SBI_EXT_SRST, 0, SBI_SRST_TYPE_SHUTDOWN, SBI_SRST_REASON_NONE, 0, 0, 0, 0);
     /* Fallback to legacy SBI shutdown if SRST is unsupported */

@@ -41,6 +41,7 @@ USER_LD    := -T user/user.ld -nostdlib
 ASM_SRCS := \
 	src/boot/entry.S \
 	src/arch/riscv64/trap_entry.S \
+	src/arch/riscv64/smp_entry.S \
 	src/arch/riscv64/switch.S \
 	src/arch/riscv64/fpu.S \
 	src/fs/initramfs_blob.S
@@ -48,6 +49,7 @@ ASM_SRCS := \
 C_SRCS := \
 	src/kernel/kmain.c \
 	src/arch/riscv64/sbi.c \
+	src/arch/riscv64/smp.c \
 	src/arch/riscv64/trap.c \
 	src/drivers/uart.c \
 	src/drivers/tty.c \
@@ -72,7 +74,7 @@ OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
 
-USER_PROGS := hello ls cat forktest echo wc grep binary phase5test sysmon ttytest
+USER_PROGS := hello ls cat forktest echo wc grep binary phase5test sysmon ttytest smptest
 USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
 BUSYBOX_CACHE := .cache/busybox
 BUSYBOX_APK_NAME := busybox-static-1.38.0-r13.apk
@@ -82,7 +84,7 @@ BUSYBOX_URL_FALLBACK := https://dl-cdn.alpinelinux.org/alpine/latest-stable/main
 QEMU_FLAGS := -machine virt \
               -bios default \
               -m 128M \
-              -smp 1 \
+              -smp 4 \
               -nographic \
               -global virtio-mmio.force-legacy=false \
               -drive file=$(DISK_IMG),if=none,format=raw,id=x0 \

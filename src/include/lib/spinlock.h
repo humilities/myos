@@ -5,10 +5,11 @@
 
 struct spinlock {
     volatile uint32_t locked;
+    volatile int owner_cpu;
     const char *name;
 };
 
-#define SPINLOCK_INIT(n) { .locked = 0U, .name = (n) }
+#define SPINLOCK_INIT(n) { .locked = 0U, .owner_cpu = -1, .name = (n) }
 
 void push_off(void);
 void pop_off(void);

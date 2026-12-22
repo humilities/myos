@@ -55,8 +55,22 @@ static void set_defaults(uintptr_t dtb_addr, struct boot_mem_info *out) {
     out->dtb_base = (uint64_t)dtb_addr;
     out->dtb_size = 0;
     out->timebase_freq = DEFAULT_TIMEBASE_FREQ;
+    out->num_harts = 1U;
+    out->hart_ids[0] = 0ULL;
+    strncpy(out->isa_str, "rv64imafdc", sizeof(out->isa_str) - 1);
     strncpy(out->model, "unknown", sizeof(out->model) - 1);
     out->valid = false;
+}
+
+static void add_hart_id(struct boot_mem_info *out, uint64_t hartid) {
+    for (uint32_t i = 0; i < out->num_harts; i++) {
+        if (out->hart_ids[i] == hartid) {
+            return;
+        }
+    }
+    if (out->num_harts < MAX_BOOT_HARTS) {
+        out->hart_ids[out->num_harts++] = hartid;
+    }
 }
 
 void dtb_parse(uintptr_t dtb_addr, struct boot_mem_info *out) {
@@ -94,8 +108,12 @@ void dtb_parse(uintptr_t dtb_addr, struct boot_mem_info *out) {
     int depth = 0;
     uint32_t addr_cells = 2U;
     uint32_t size_cells = 2U;
+    uint32_t cpus_addr_cells = 1U;
     bool in_cpus = false;
+    bool in_cpu_node = false;
     bool in_memory = false;
+    uint32_t saved_num_harts = out->num_harts;
+    out->num_harts = 0U;
 
     while (off + 4U <= size_dt_struct) {
         uint32_t token = be32_to_cpu(struct_base + off);
@@ -117,9 +135,13 @@ void dtb_parse(uintptr_t dtb_addr, struct boot_mem_info *out) {
                 in_cpus = (strcmp(name, "cpus") == 0);
                 in_memory = (strcmp(name, "memory") == 0 ||
                              strncmp(name, "memory@", 7) == 0);
+            } else if (depth == 3 && in_cpus) {
+                in_cpu_node = (strncmp(name, "cpu@", 4) == 0);
             }
         } else if (token == FDT_END_NODE) {
-            if (depth == 2) {
+            if (depth == 3) {
+                in_cpu_node = false;
+            } else if (depth == 2) {
                 in_cpus = false;
                 in_memory = false;
             }
@@ -154,12 +176,28 @@ void dtb_parse(uintptr_t dtb_addr, struct boot_mem_info *out) {
                     out->model[copy_len] = '\0';
                 }
             } else if (depth == 2 && in_cpus) {
-                if (strcmp(prop_name, "timebase-frequency") == 0) {
+                if (strcmp(prop_name, "#address-cells") == 0 && len == 4U) {
+                    cpus_addr_cells = be32_to_cpu(prop_data);
+                } else if (strcmp(prop_name, "timebase-frequency") == 0) {
                     if (len == 4U) {
                         out->timebase_freq = (uint64_t)be32_to_cpu(prop_data);
                     } else if (len == 8U) {
                         out->timebase_freq = read_cells(prop_data, 2U);
                     }
+                }
+            } else if (depth == 3 && in_cpu_node) {
+                if (strcmp(prop_name, "reg") == 0) {
+                    uint32_t cells = (cpus_addr_cells == 2U && len >= 8U) ? 2U : 1U;
+                    if (len >= cells * 4U) {
+                        add_hart_id(out, read_cells(prop_data, cells));
+                    }
+                } else if (strcmp(prop_name, "riscv,isa") == 0 && len > 0U) {
+                    size_t copy_len = len;
+                    if (copy_len >= sizeof(out->isa_str)) {
+                        copy_len = sizeof(out->isa_str) - 1U;
+                    }
+                    memcpy(out->isa_str, prop_data, copy_len);
+                    out->isa_str[copy_len] = '\0';
                 }
             } else if (depth == 2 && in_memory) {
                 if (strcmp(prop_name, "reg") == 0) {
@@ -185,5 +223,10 @@ void dtb_parse(uintptr_t dtb_addr, struct boot_mem_info *out) {
         } else {
             break;
         }
+    }
+
+    if (out->num_harts == 0U) {
+        out->num_harts = saved_num_harts;
+        out->hart_ids[0] = 0ULL;
     }
 }

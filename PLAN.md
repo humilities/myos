@@ -45,7 +45,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ## 4. 分阶段开发路线图（Milestones）
 
-### 已完成阶段（Phase 0–7）
+### 已完成阶段（Phase 0–8）
 
 #### Phase 0：点火起飞 —— S-Mode 与串口输出
 - [x] 编写 `Makefile` 与链接脚本 `linker.ld`（内核入口地址 `0x80200000`，符合 OpenSBI 约定）。
@@ -94,17 +94,16 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 - [x] 打造自研旗舰 Shell **`/bin/binary`**（由 `sh` 演进而来，零外部库依赖，汲取 Fish/Zsh 现代设计思想）：Raw 模式行编辑、实时语法高亮（命令绿/红、操作符品红、引号黄、变量青、参数亮青、存在路径下划线）、历史幽灵自动补全（Ghost Autosuggestion）、智能 Tab 补全、历史持久化（`/tmp/.binary_history`）、`;`/`&&`/`||` 链式执行、`>`/`>>`/`<`/多级管道、环境变量与 `$?`/`$VAR` 展开、`alias`、POSIX 前台进程组作业控制（`setpgid` + `TIOCSPGRP`，`Ctrl-C` 0.02s 终止子任务）与 `-c` 脚本模式；修复 `user/crt0.S` 传递 Linux 标准 `envp`。
 - [x] 打造终端彩色 **Dashboard TUI**（`/bin/sysmon`，支持 `--once` 快照与 Raw 模式备用屏 500ms `ppoll` 实时刷新、排序与方向键选择）及自动化测试 `/bin/ttytest`、`/bin/binary -c` 自检。
 
+#### Phase 8：多核 SMP（`-smp 4` + OpenSBI HSM + Per-CPU）
+- [x] 解析 DTB `/cpus/cpu@*` 与 `riscv,isa`，通过 **`SBI_EXT_HSM`**（`sbi_hart_start`）引导全部从核进入 S-Mode（兼容任意 Boot Hart）。
+- [x] 基于 `tp` 寄存器实现 **Per-CPU `struct cpu`** 状态，在 `trap_entry.S` 中通过 `trap_frame.kernel_tp` 严格保障跨核迁移安全。
+- [x] 升级 **Per-CPU 自旋锁**（`noff`/`intena`/`owner_cpu`）、Per-Hart **PLIC / Timer** 与 SMP 调度器（`idle/0..idle/N-1`、`tty_tx` 与 `tmpfs` 并发保护）。
+- [x] 通过 **`SBI_EXT_IPI`** 唤醒空闲从核、通过 **`SBI_EXT_RFNC`**（`sbi_remote_sfence_vma`）实现全核远程 TLB Shootdown（上下文切换保留本地 `sfence.vma`）。
+- [x] 提供真实 `/proc/cpuinfo`、带 `CPU` 列的 `ps`/`/proc/tasks`、`cpus` 命令、多核 `sysmon` TUI 以及内核/用户态 `smptest` 压测。
+
 ---
 
-### 规划阶段（Phase 8–10：终端优先 SOTA 路线图）
-
-#### Phase 8：多核 SMP（`-smp 4` + OpenSBI HSM + Per-CPU）
-**目标**：从单核迈向真正的多核对称多处理内核。
-- [ ] 通过 **`SBI_EXT_HSM`** 引导全部从核（Secondary Harts）进入 S-Mode 并完成独立初始化。
-- [ ] 基于 `tp` 寄存器实现 **Per-CPU `struct cpu`** 状态（当前任务、中断嵌套计数、本地时间片与统计）。
-- [ ] 完成 Per-Hart **PLIC / Timer** 中断路由与多核调度（核间负载迁移与自旋锁审计）。
-- [ ] 通过 **`SBI_EXT_IPI`** 与 **`SBI_EXT_RFNC`** 实现核间中断与远程 TLB Shootdown，确保 CoW/页表修改在多核下严格一致。
-- [ ] 提供真实 `/proc/cpuinfo`、带 CPU 核号的 `ps`，并在 `ash` 中跑通多核并行负载验证。
+### 规划阶段（Phase 9–10：终端优先 SOTA 路线图）
 
 #### Phase 9：完整 Ext2、LRU Block Cache 与内核可观测性
 **目标**：补齐工业级存储路径与动态 `/proc` 视图，让原生系统监控工具开箱即用。
@@ -127,7 +126,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 > **强制规范**：每完成一个 Phase，必须同步编写对应的 `docs/phaseN.md`（覆盖动机、设计权衡、架构图、代码拆解、先进思想、踩坑与验证）。
 
 - 完整索引：[docs/README.md](./docs/README.md)
-- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md)
+- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md) · [Phase 8](./docs/phase8.md)
 
 ---
 
@@ -142,7 +141,7 @@ myos/
 ├── linker.ld                   # RISC-V 内核链接脚本 (0x80200000)
 ├── src/
 │   ├── boot/                   # entry.S 启动汇编
-│   ├── arch/riscv64/           # sbi.c、trap_entry.S/trap.c、switch.S、fpu.S（规划：SMP HSM/IPI）
+│   ├── arch/riscv64/           # sbi.c、smp.c/smp_entry.S、trap_entry.S/trap.c、switch.S、fpu.S
 │   ├── drivers/                # uart.c、tty.c、plic.c、virtio_blk.c（规划：virtio_net.c）
 │   ├── mm/                     # dtb.c、pmm.c（含引用计数）、vmm.c（Sv39/CoW）、kmalloc.c
 │   ├── proc/                   # sched.c、elf.c（ELF64/static-PIE/auxv）、syscall.c
@@ -151,7 +150,7 @@ myos/
 │   ├── lib/                    # kprintf.c、string.c、spinlock.c
 │   ├── include/                # 各子系统头文件与 CSR/SBI/ABI 定义
 │   └── kernel/                 # kmain.c 与系统初始化
-└── user/                       # crt0.S、ulib、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ttytest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
+└── user/                       # crt0.S、ulib、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ttytest、smptest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
 ```
 
 ---

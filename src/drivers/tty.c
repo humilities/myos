@@ -29,6 +29,7 @@ struct tty_state {
 };
 
 static struct tty_state g_tty;
+static struct spinlock g_tty_tx_lock = SPINLOCK_INIT("tty_tx");
 
 static void tty_reset_termios_locked(void) {
     struct linux_termios *t = &g_tty.termios;
@@ -503,10 +504,12 @@ static ssize_t tty_write(struct vnode *vn, size_t offset, const void *buf, size_
     uint32_t oflag = g_tty.termios.c_oflag;
     spin_unlock(&g_tty.lock);
 
+    spin_lock(&g_tty_tx_lock);
     if (!(oflag & TTY_OPOST)) {
         for (size_t i = 0; i < count; i++) {
             uart_putc(p[i]);
         }
+        spin_unlock(&g_tty_tx_lock);
         return (ssize_t)count;
     }
 
@@ -523,6 +526,7 @@ static ssize_t tty_write(struct vnode *vn, size_t offset, const void *buf, size_
             uart_putc(c);
         }
     }
+    spin_unlock(&g_tty_tx_lock);
     return (ssize_t)count;
 }
 

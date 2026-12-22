@@ -62,8 +62,10 @@ trap_vector:
     andi t1, t0, 0x100
     bnez t1, .Lsave_kernel_sp
 
-    /* From U-Mode: pull parked user_sp out of sscratch and clear sscratch = 0 */
+    /* From U-Mode: pull parked user_sp out of sscratch, clear sscratch = 0,
+     * and restore this CPU's kernel struct cpu* into tp (user TLS stays at 24(sp)). */
     csrrw t0, sscratch, zero
+    ld    tp, 280(sp)
     j     .Lstore_orig_sp
 
 .Lsave_kernel_sp:
@@ -103,9 +105,11 @@ trap_return:
     andi t0, t0, 0x100
     bnez t0, .Lret_to_kernel
 
-    /* Returning to U-Mode: park kernel stack top in sscratch */
+    /* Returning to U-Mode: park kernel stack top in sscratch and save
+     * the *current* CPU's kernel struct cpu* (migration-safe). */
     addi t0, sp, 288
     csrw sscratch, t0
+    sd   tp, 280(sp)
 
     ld ra,    0(sp)
     ld gp,   16(sp)
@@ -145,7 +149,8 @@ trap_return:
 .Lret_to_kernel:
     ld ra,    0(sp)
     ld gp,   16(sp)
-    ld tp,   24(sp)
+    /* Do NOT restore tp (24(sp)) when returning to S-Mode so a kernel thread
+     * migrated from CPU A to CPU B never clobbers CPU B's Per-CPU tp pointer. */
     ld t0,   32(sp)
     ld t1,   40(sp)
     ld t2,   48(sp)

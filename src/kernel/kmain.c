@@ -1,3 +1,4 @@
+#include "arch/riscv64/cpu.h"
 #include "arch/riscv64/csr.h"
 #include "arch/riscv64/sbi.h"
 #include "arch/riscv64/trap.h"
@@ -40,7 +41,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-7: SOTA TTY + binary shell + TUI       \n");
+    kprintf("   Phase 0-8: Multi-Core SMP + TTY + binary shell \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -62,6 +63,7 @@ static void print_mem_status(void) {
             g_mem_info.model, g_mem_info.valid ? 1U : 0U);
     kprintf("[dtb ] RAM         : 0x%016lx (%lu MiB)\n",
             g_mem_info.ram_base, g_mem_info.ram_size / (1024UL * 1024UL));
+    kprintf("[dtb ] harts       : %u (isa=%s)\n", g_mem_info.num_harts, g_mem_info.isa_str);
     kprintf("[dtb ] timebase    : %lu Hz\n", g_mem_info.timebase_freq);
     kprintf("[dtb ] blob        : 0x%016lx (%lu bytes)\n",
             g_mem_info.dtb_base, g_mem_info.dtb_size);
@@ -406,6 +408,124 @@ static void binary_self_test(void) {
     kprintf("[test] binary shell self-test passed!\n");
 }
 
+struct smp_test_ctx {
+    struct spinlock lock;
+    volatile uint64_t spin_sum;
+    volatile uint64_t atomic_sum;
+    volatile uint32_t cpu_seen_mask;
+    volatile uint64_t iters_per_worker;
+    volatile int active;
+};
+
+static void smp_worker(void *arg) {
+    struct smp_test_ctx *ctx = (struct smp_test_ctx *)arg;
+    uint64_t n = ctx->iters_per_worker;
+    uint32_t local_mask = 0U;
+
+    for (uint64_t i = 0; i < n; i++) {
+        local_mask |= (1U << cpu_id());
+        spin_lock(&ctx->lock);
+        ctx->spin_sum++;
+        spin_unlock(&ctx->lock);
+        __sync_fetch_and_add(&ctx->atomic_sum, 1ULL);
+        if ((i & 0x3FFFULL) == 0ULL) {
+            sched_yield();
+        }
+    }
+    __sync_fetch_and_or(&ctx->cpu_seen_mask, local_mask);
+    __sync_fetch_and_sub(&ctx->active, 1);
+    task_exit(0);
+}
+
+static int count_bits32(uint32_t x) {
+    int c = 0;
+    while (x) {
+        c += (int)(x & 1U);
+        x >>= 1;
+    }
+    return c;
+}
+
+static void smp_self_test(void) {
+    struct pmm_stats p_before, p_after;
+    struct kmalloc_stats k_before, k_after;
+
+    kprintf("[test] running SMP self-test (online=%d harts)...\n", smp_online_count());
+    pmm_get_stats(&p_before);
+    kmalloc_get_stats(&k_before);
+
+    struct smp_test_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    spin_init(&ctx.lock, "smp_test");
+    ctx.iters_per_worker = 50000ULL;
+    ctx.active = 4;
+
+    int pids[4];
+    for (int i = 0; i < 4; i++) {
+        pids[i] = kthread_create("smp_work", smp_worker, &ctx);
+        if (pids[i] < 0) {
+            panic("smptest: failed to create worker %d", i);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        int code = -1;
+        int wp = task_wait(pids[i], &code);
+        if (wp != pids[i] || code != 0) {
+            panic("smptest: worker %d wait failed (wp=%d code=%d)", i, wp, code);
+        }
+    }
+
+    uint64_t expected = 4ULL * ctx.iters_per_worker;
+    if (ctx.spin_sum != expected || ctx.atomic_sum != expected) {
+        panic("smptest: sum mismatch (spin=%lu atomic=%lu expected=%lu)",
+              ctx.spin_sum, ctx.atomic_sum, expected);
+    }
+    int distinct = count_bits32(ctx.cpu_seen_mask);
+    if (smp_online_count() > 1 && distinct < 2) {
+        panic("smptest: workers only ran on %d CPU(s) (mask=0x%x)", distinct, ctx.cpu_seen_mask);
+    }
+
+    uint64_t total_ipis = 0;
+    for (int i = 0; i < smp_num_cpus(); i++) {
+        struct cpu *c = smp_cpu(i);
+        if (c) total_ipis += c->ipis;
+    }
+    uint64_t shootdowns = smp_tlb_shootdown_count();
+    if (smp_online_count() > 1 && total_ipis == 0) {
+        panic("smptest: expected IPIs > 0 across secondary harts");
+    }
+
+    /* User-space parallel CoW/mmap test */
+    char *uargv[] = { "/bin/smptest", NULL };
+    int upid = user_spawn("/bin/smptest", 1, uargv);
+    if (upid < 0) {
+        panic("smptest: failed to spawn /bin/smptest");
+    }
+    int ucode = -1;
+    int uwp = task_wait(upid, &ucode);
+    if (uwp != upid || ucode != 0) {
+        panic("smptest: /bin/smptest failed (wp=%d code=%d)", uwp, ucode);
+    }
+
+    uint64_t shootdowns_after = smp_tlb_shootdown_count();
+    if (smp_online_count() > 1 && shootdowns_after == 0) {
+        panic("smptest: expected remote TLB shootdowns > 0");
+    }
+
+    pmm_get_stats(&p_after);
+    kmalloc_get_stats(&k_after);
+    if (p_after.free_pages != p_before.free_pages) {
+        panic("smptest: PMM leak (%lu -> %lu)", p_before.free_pages, p_after.free_pages);
+    }
+    if (k_after.used_bytes != k_before.used_bytes) {
+        panic("smptest: heap leak (%lu -> %lu)",
+              (uint64_t)k_before.used_bytes, (uint64_t)k_after.used_bytes);
+    }
+
+    kprintf("[test] SMP self-test passed! (cpus=%d mask=0x%x sum=%lu ipis=%lu tlb_rfnc=%lu->%lu)\n",
+            distinct, ctx.cpu_seen_mask, ctx.spin_sum, total_ipis, shootdowns, shootdowns_after);
+}
+
 static int split_args(char *line, char *argv[], int max_args) {
     int argc = 0;
     char *p = line;
@@ -449,6 +569,7 @@ static void print_help(void) {
     kprintf("  regs                - Inspect S-Mode CSR registers\n");
     kprintf("  mem                 - Show DTB, PMM, Sv39, and heap status\n");
     kprintf("  ps                  - List tasks and scheduler statistics\n");
+    kprintf("  cpus                - Show per-CPU online status, ticks, IPIs, TLB shootdowns\n");
     kprintf("  spawn               - Spawn a background sleeping demo thread\n");
     kprintf("  binary              - Launch self-built SOTA shell (/bin/binary)\n");
     kprintf("  ash                 - Launch native Alpine BusyBox 1.38.0 ash shell\n");
@@ -465,6 +586,7 @@ static void print_help(void) {
     kprintf("  bbtest              - Run native BusyBox 1.38.0 ash/awk/sha256sum test\n");
     kprintf("  ttytest             - Run /bin/ttytest (termios/ppoll/pselect6/O_NONBLOCK)\n");
     kprintf("  bintest             - Run /bin/binary -c self-test (env/chain/redir/pipe)\n");
+    kprintf("  smptest             - Run 4-core SMP kernel & user CoW/mmap stress test\n");
     kprintf("  ebreak              - Trigger a recoverable ebreak exception\n");
     kprintf("  fault               - Trigger an Sv39 load page fault\n");
     kprintf("  panic               - Trigger a test kernel panic\n");
@@ -499,6 +621,8 @@ static void run_command(const char *cmd) {
         print_mem_status();
     } else if (strcmp(argv[0], "ps") == 0) {
         sched_print_tasks();
+    } else if (strcmp(argv[0], "cpus") == 0) {
+        smp_print_cpus();
     } else if (strcmp(argv[0], "spawn") == 0) {
         int pid = kthread_create("demo_bg", demo_bg_thread, NULL);
         if (pid < 0) {
@@ -558,6 +682,8 @@ static void run_command(const char *cmd) {
         tty_self_test();
     } else if (strcmp(argv[0], "bintest") == 0) {
         binary_self_test();
+    } else if (strcmp(argv[0], "smptest") == 0) {
+        smp_self_test();
     } else if (strcmp(argv[0], "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
@@ -620,11 +746,15 @@ static void kconsole_thread(void *arg) {
     busybox_self_test();
     tty_self_test();
     binary_self_test();
+    smp_self_test();
 
     debug_console_loop();
 }
 
 void kmain(uint64_t hartid, uintptr_t dtb_addr) {
+    /* Initialize Per-CPU tp pointer BEFORE any spinlock, trap, or kprintf */
+    cpu_init_boot(hartid);
+
     /* Phase 0: Serial console and early boot diagnostics */
     uart_init();
     print_banner(hartid, dtb_addr);
@@ -635,10 +765,10 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
 
     /* Phase 2: DTB discovery, PMM, Sv39 paging, and kernel heap */
     dtb_parse(dtb_addr, &g_mem_info);
-    kprintf("[init] DTB parsed: model='%s' ram=0x%016lx (%lu MiB) dtb=%lu B valid=%u\n",
+    kprintf("[init] DTB parsed: model='%s' ram=0x%016lx (%lu MiB) harts=%u dtb=%lu B valid=%u\n",
             g_mem_info.model, g_mem_info.ram_base,
             g_mem_info.ram_size / (1024UL * 1024UL),
-            g_mem_info.dtb_size, g_mem_info.valid ? 1U : 0U);
+            g_mem_info.num_harts, g_mem_info.dtb_size, g_mem_info.valid ? 1U : 0U);
 
     pmm_init(&g_mem_info);
     struct pmm_stats pstats;
@@ -664,28 +794,31 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
         ext2_mount("/disk");
     }
 
-    /* Phase 1: PLIC external IRQ and SBI timer IRQ */
+    /* Phase 1: PLIC external IRQ and SBI timer IRQ (+ Phase 8 SSIE for IPI) */
     plic_init();
     plic_init_hart(hartid);
     plic_enable_irq(hartid, UART0_IRQ, 1U);
-    csr_set(sie, SIE_SEIE);
+    csr_set(sie, SIE_SEIE | SIE_SSIE);
     kprintf("[init] PLIC configured (UART0 IRQ=%u enabled)\n", UART0_IRQ);
 
     timer_init();
     kprintf("[init] SBI timer armed (%lu Hz)\n", TIMER_FREQ_HZ);
 
-    /* Enable global S-Mode interrupts */
-    csr_set(sstatus, SSTATUS_SIE);
-    kprintf("[init] S-Mode interrupts enabled (sstatus=0x%016lx, sie=0x%016lx)\n",
-            csr_read(sstatus), csr_read(sie));
-
-    /* Phase 3: Task scheduler and console kernel thread */
+    /* Phase 3 & 8: Scheduler, secondary hart HSM bring-up, and console thread */
     sched_init();
+    smp_boot_secondaries(&g_mem_info);
+
     int kcon_pid = kthread_create("kconsole", kconsole_thread, NULL);
     if (kcon_pid < 0) {
         panic("kmain: failed to create kconsole thread");
     }
-    kprintf("[init] scheduler started (idle=0, kconsole=%d)\n", kcon_pid);
+    kprintf("[init] scheduler started (%d cpus, kconsole=%d)\n",
+            smp_online_count(), kcon_pid);
+
+    /* Enable global S-Mode interrupts */
+    csr_set(sstatus, SSTATUS_SIE);
+    kprintf("[init] S-Mode interrupts enabled (sstatus=0x%016lx, sie=0x%016lx)\n",
+            csr_read(sstatus), csr_read(sie));
 
     sched_idle_loop();
 }

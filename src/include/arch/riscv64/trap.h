@@ -42,8 +42,8 @@ struct trap_frame {
     uint64_t sstatus; /* 248 */
     uint64_t sepc;    /* 256 */
     uint64_t stval;   /* 264 */
-    uint64_t scause;  /* 272 */
-    uint64_t _pad;    /* 280: 16-byte stack alignment padding */
+    uint64_t scause;    /* 272 */
+    uint64_t kernel_tp; /* 280: saved kernel struct cpu* while in U-Mode */
 };
 
 /* QEMU virt timebase is 10 MHz -> 10 ms per tick (100 Hz) */
@@ -52,7 +52,9 @@ struct trap_frame {
 #define TIMER_INTERVAL  (TIMEBASE_HZ / TIMER_FREQ_HZ)
 
 void trap_init(uint64_t hartid);
+void trap_init_hart(void);
 void timer_init(void);
+void timer_init_hart(void);
 uint64_t timer_get_ticks(void);
 void trap_handler(struct trap_frame *tf);
 void trap_return_from(struct trap_frame *tf) __attribute__((noreturn));

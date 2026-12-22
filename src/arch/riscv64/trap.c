@@ -1,9 +1,11 @@
 #include "arch/riscv64/trap.h"
+#include "arch/riscv64/cpu.h"
 #include "arch/riscv64/csr.h"
 #include "arch/riscv64/sbi.h"
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "kprintf.h"
+#include "lib/spinlock.h"
 #include "mm/vmm.h"
 #include "proc/syscall.h"
 #include "proc/task.h"
@@ -11,7 +13,6 @@
 extern void trap_vector(void);
 
 static volatile uint64_t g_ticks = 0;
-static uint64_t g_boot_hartid = 0;
 
 static const char *exception_name(uint64_t code) {
     switch (code) {
@@ -46,7 +47,8 @@ static void dump_trap_frame(const struct trap_frame *tf) {
 }
 
 static void handle_external_irq(void) {
-    uint32_t irq = plic_claim(g_boot_hartid);
+    uint64_t hartid = mycpu()->hartid;
+    uint32_t irq = plic_claim(hartid);
     if (irq == 0) {
         return;
     }
@@ -56,33 +58,44 @@ static void handle_external_irq(void) {
             uart_handle_irq();
             break;
         default:
-            kprintf("[plic] unhandled external IRQ %u\n", irq);
+            kprintf("[plic] hart %lu unhandled external IRQ %u\n", hartid, irq);
             break;
     }
 
-    plic_complete(g_boot_hartid, irq);
+    plic_complete(hartid, irq);
 }
 
 static void handle_timer_irq(void) {
-    g_ticks++;
+    mycpu()->ticks++;
+    if (cpu_id() == 0) {
+        g_ticks++;
+    }
     sbi_set_timer(rdtime() + TIMER_INTERVAL);
-    if (sched_on_tick()) {
+    if (irq_noff() == 0 && sched_on_tick()) {
         sched_yield();
     }
 }
 
-void trap_init(uint64_t hartid) {
-    g_boot_hartid = hartid;
+void trap_init_hart(void) {
     /* Invariant: sscratch == 0 while executing in S-Mode */
     csr_write(sscratch, 0);
     /* Direct mode: lower 2 bits of stvec are 00 (trap_vector is 4-byte aligned) */
     csr_write(stvec, (uintptr_t)trap_vector);
 }
 
-void timer_init(void) {
-    g_ticks = 0;
+void trap_init(uint64_t hartid) {
+    UNUSED(hartid);
+    trap_init_hart();
+}
+
+void timer_init_hart(void) {
     sbi_set_timer(rdtime() + TIMER_INTERVAL);
     csr_set(sie, SIE_STIE);
+}
+
+void timer_init(void) {
+    g_ticks = 0;
+    timer_init_hart();
 }
 
 uint64_t timer_get_ticks(void) {
@@ -108,6 +121,11 @@ void trap_handler(struct trap_frame *tf) {
                 break;
             case IRQ_S_SOFT:
                 csr_clear(sip, SIE_SSIE);
+                smp_handle_ipi();
+                if (sched_is_running() && irq_noff() == 0 &&
+                    mycpu()->current == mycpu()->idle) {
+                    sched_yield();
+                }
                 break;
             default:
                 kprintf("[trap] unexpected interrupt: cause=%lu\n", code);

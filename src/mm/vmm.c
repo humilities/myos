@@ -1,4 +1,5 @@
 #include "mm/vmm.h"
+#include "arch/riscv64/cpu.h"
 #include "arch/riscv64/csr.h"
 #include "drivers/plic.h"
 #include "drivers/uart.h"
@@ -57,12 +58,18 @@ pte_t *vmm_walk(pagetable_t pt, uintptr_t va, bool alloc) {
     return &pt[VPN(va, 0U)];
 }
 
+void vmm_flush_tlb_local_all(void) {
+    __asm__ volatile("sfence.vma zero, zero" ::: "memory");
+}
+
 void vmm_flush_tlb_all(void) {
     __asm__ volatile("sfence.vma zero, zero" ::: "memory");
+    smp_tlb_shootdown_all();
 }
 
 void vmm_flush_tlb_page(uintptr_t va) {
     __asm__ volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
+    smp_tlb_shootdown_page(va);
 }
 
 pagetable_t vmm_kernel_pagetable(void) {

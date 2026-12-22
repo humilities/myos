@@ -5,6 +5,7 @@
 struct mon_task {
     int pid;
     int ppid;
+    int cpu;
     char state[16];
     uint64_t ticks;
     uint64_t switches;
@@ -100,6 +101,7 @@ static int load_tasks(struct mon_task *out, int max_tasks) {
         struct mon_task *t = &out[count];
         t->pid = (int)parse_u64(&p);
         t->ppid = (int)parse_u64(&p);
+        t->cpu = (int)parse_u64(&p);
         parse_word(&p, t->state, sizeof(t->state));
         t->ticks = parse_u64(&p);
         t->switches = parse_u64(&p);
@@ -173,6 +175,20 @@ static void print_u64_right(uint64_t val, int width) {
     }
 }
 
+static int count_cpus(void) {
+    char buf[2048];
+    if (read_file_all("/proc/cpuinfo", buf, sizeof(buf)) <= 0) {
+        return 1;
+    }
+    int n = 0;
+    const char *p = buf;
+    while ((p = ustrstr(p, "processor")) != (const char *)0) {
+        n++;
+        p += 9;
+    }
+    return (n > 0) ? n : 1;
+}
+
 static void render_frame(int once, int sort_by_ticks, int selected) {
     struct linux_utsname uts;
     struct linux_sysinfo si;
@@ -187,6 +203,7 @@ static void render_frame(int once, int sort_by_ticks, int selected) {
     uint64_t free_kb = si.freeram / 1024ULL;
     uint64_t used_kb = (total_kb >= free_kb) ? (total_kb - free_kb) : 0;
 
+    int ncpus = count_cpus();
     struct mon_task tasks[MAX_MON_TASKS];
     int ntasks = load_tasks(tasks, MAX_MON_TASKS);
     sort_tasks(tasks, ntasks, sort_by_ticks);
@@ -200,10 +217,10 @@ static void render_frame(int once, int sort_by_ticks, int selected) {
     uputs("\x1b[1;36m  __  __        ___  ____  \x1b[0m  \x1b[1;37mMyOS\x1b[0m (\x1b[33m");
     uprintf("%s\x1b[0m)  \x1b[90m%s %s\x1b[0m\n", uts.machine, uts.sysname, uts.release);
     uputs("\x1b[1;36m |  \\/  |_   _ / _ \\/ ___| \x1b[0m  ");
-    uprintf("TTY: \x1b[32m%ux%u\x1b[0m  Uptime: \x1b[35m%lus\x1b[0m  Tasks: \x1b[1;33m%u\x1b[0m\n",
-            (unsigned)ws.ws_col, (unsigned)ws.ws_row,
+    uprintf("TTY: \x1b[32m%ux%u\x1b[0m  CPUs: \x1b[1;36m%d\x1b[0m  Uptime: \x1b[35m%lus\x1b[0m  Tasks: \x1b[1;33m%u\x1b[0m\n",
+            (unsigned)ws.ws_col, (unsigned)ws.ws_row, ncpus,
             (unsigned long)si.uptime, (unsigned)si.procs);
-    uputs("\x1b[1;36m | |\\/| | | | | | | \\___ \\ \x1b[0m  Shell: BusyBox 1.38.0 ash (musl static-PIE)\n");
+    uputs("\x1b[1;36m | |\\/| | | | | | | \\___ \\ \x1b[0m  Shell: /bin/binary (self-built SOTA)\n");
     uputs("\x1b[1;36m | |  | | |_| | |_| |___) |\x1b[0m  Sort:  \x1b[1;36m");
     uputs(sort_by_ticks ? "TICKS" : "PID");
     uputs("\x1b[0m  Keys: \x1b[90m[q]uit [p]id [t]icks [r]efresh [Up/Dn]\x1b[0m\n");
@@ -211,7 +228,7 @@ static void render_frame(int once, int sort_by_ticks, int selected) {
     print_ram_bar(used_kb, total_kb, 22);
     uputs("\n\x1b[1;36m         |___/             \x1b[0m\n");
 
-    uputs("\x1b[7m  PID  PPID  STATE      TICKS  SWITCHES  COMMAND                       \x1b[0m\n");
+    uputs("\x1b[7m  PID  PPID  CPU  STATE      TICKS  SWITCHES  COMMAND                   \x1b[0m\n");
 
     int max_rows = once ? ntasks : ((int)ws.ws_row - 9);
     if (max_rows < 3) max_rows = 3;
@@ -226,6 +243,8 @@ static void render_frame(int once, int sort_by_ticks, int selected) {
         print_u64_right((uint64_t)t->pid, 5);
         uputs(" ");
         print_u64_right((uint64_t)t->ppid, 5);
+        uputs(" ");
+        print_u64_right((uint64_t)t->cpu, 4);
         uputs("  ");
         if (!is_sel) {
             uputs(state_color(t->state));
@@ -244,7 +263,7 @@ static void render_frame(int once, int sort_by_ticks, int selected) {
     }
 
     if (!once) {
-        uputs("\x1b[90m-- MyOS Terminal Dashboard (Phase 7 TTY / ppoll 500ms) --\x1b[0m");
+        uputs("\x1b[90m-- MyOS Terminal Dashboard (Phase 8 SMP / ppoll 500ms) --\x1b[0m");
     }
 }
 

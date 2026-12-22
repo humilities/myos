@@ -1,4 +1,5 @@
 #include "proc/task.h"
+#include "arch/riscv64/cpu.h"
 #include "arch/riscv64/csr.h"
 #include "arch/riscv64/trap.h"
 #include "kprintf.h"
@@ -10,9 +11,8 @@
 extern char _stack_bottom[];
 extern char _stack_top[];
 
-static struct task_struct g_idle_task;
+static struct task_struct g_idle_tasks[MAX_CPUS];
 static struct task_struct *g_tasks[MAX_TASKS];
-static struct task_struct *g_current = NULL;
 static struct spinlock g_sched_lock = SPINLOCK_INIT("sched");
 static bool g_sched_ready = false;
 static int g_next_pid = 1;
@@ -104,6 +104,10 @@ static void wakeup_locked(void *chan) {
 }
 
 static struct task_struct *pick_next_locked(void) {
+    struct cpu *c = mycpu();
+    struct task_struct *cur = c->current;
+    struct task_struct *idle = c->idle;
+
     for (int offset = 1; offset <= MAX_TASKS; offset++) {
         int idx = (g_rr_cursor + offset) % MAX_TASKS;
         if (idx == 0) {
@@ -116,12 +120,12 @@ static struct task_struct *pick_next_locked(void) {
         }
     }
 
-    if (g_current && g_current != &g_idle_task &&
-        (g_current->state == TASK_RUNNING || g_current->state == TASK_RUNNABLE)) {
-        return g_current;
+    if (cur && cur != idle &&
+        (cur->state == TASK_RUNNING || cur->state == TASK_RUNNABLE)) {
+        return cur;
     }
 
-    return &g_idle_task;
+    return idle;
 }
 
 static void schedule_locked(void) {
@@ -129,7 +133,8 @@ static void schedule_locked(void) {
         panic("schedule_locked: bad lock nesting noff=%d", irq_noff());
     }
 
-    struct task_struct *prev = g_current;
+    struct cpu *c = mycpu();
+    struct task_struct *prev = c->current;
     struct task_struct *next = pick_next_locked();
 
     if (prev->state == TASK_RUNNING && next != prev) {
@@ -137,14 +142,16 @@ static void schedule_locked(void) {
     }
     next->state = TASK_RUNNING;
     next->time_slice = DEFAULT_TIME_SLICE;
+    next->last_cpu = c->cpu_id;
 
     if (next == prev) {
         return;
     }
 
     next->switches++;
+    c->switches++;
     bool saved_intena = irq_get_intena();
-    g_current = next;
+    c->current = next;
 
     /* Lazy-dirty RV64D hardware FPU context switch */
     if (prev->user_pgtbl && prev->trap_frame &&
@@ -159,7 +166,7 @@ static void schedule_locked(void) {
 
     if (next->satp != prev->satp) {
         csr_write(satp, next->satp);
-        vmm_flush_tlb_all();
+        vmm_flush_tlb_local_all();
     }
 
     switch_to(&prev->context, &next->context);
@@ -172,7 +179,7 @@ static void kthread_bootstrap(void) {
     irq_set_intena(true);
     spin_unlock(&g_sched_lock);
 
-    struct task_struct *cur = g_current;
+    struct task_struct *cur = mycpu()->current;
     if (cur && cur->entry) {
         cur->entry(cur->entry_arg);
     }
@@ -184,11 +191,11 @@ static void user_bootstrap(void) {
     irq_set_intena(true);
     spin_unlock(&g_sched_lock);
 
-    struct task_struct *cur = g_current;
+    struct task_struct *cur = mycpu()->current;
     trap_return_from(cur->trap_frame);
 }
 
-static int enqueue_task(struct task_struct *t) {
+static int enqueue_task(struct task_struct *t, bool set_self_pgid) {
     spin_lock(&g_sched_lock);
     int slot = -1;
     for (int i = 1; i < MAX_TASKS; i++) {
@@ -202,13 +209,20 @@ static int enqueue_task(struct task_struct *t) {
         return -1;
     }
 
+    struct task_struct *cur = mycpu()->current;
     t->pid = g_next_pid++;
-    t->parent = g_current ? g_current : &g_idle_task;
+    if (set_self_pgid) {
+        t->pgid = t->pid;
+    }
+    t->parent = cur ? cur : &g_idle_tasks[0];
     t->ppid = t->parent->pid;
+    t->last_cpu = cpu_id();
     t->state = TASK_RUNNABLE;
     g_tasks[slot] = t;
     int pid = t->pid;
     spin_unlock(&g_sched_lock);
+
+    smp_send_resched_ipi_others();
     return pid;
 }
 
@@ -257,23 +271,41 @@ int task_fd_close(struct task_struct *t, int fd) {
     return 0;
 }
 
+void sched_init_cpu_idle(int cid, void *kstack, size_t kstack_size) {
+    if (cid < 0 || cid >= MAX_CPUS) {
+        return;
+    }
+    struct task_struct *idle = &g_idle_tasks[cid];
+    memset(idle, 0, sizeof(*idle));
+
+    idle->pid = 0;
+    idle->ppid = 0;
+    idle->last_cpu = cid;
+    strncpy(idle->name, "idle/0", TASK_NAME_LEN - 1);
+    idle->name[5] = (char)('0' + (cid % 10));
+    idle->state = TASK_RUNNING;
+    idle->kstack = kstack;
+    idle->kstack_size = kstack_size;
+    idle->satp = vmm_kernel_satp();
+    idle->time_slice = DEFAULT_TIME_SLICE;
+    idle->parent = &g_idle_tasks[0];
+    strncpy(idle->cwd, "/", VFS_PATH_MAX - 1);
+
+    struct cpu *c = smp_cpu(cid);
+    if (c) {
+        c->idle = idle;
+        c->current = idle;
+    }
+}
+
 void sched_init(void) {
     memset(g_tasks, 0, sizeof(g_tasks));
-    memset(&g_idle_task, 0, sizeof(g_idle_task));
+    memset(g_idle_tasks, 0, sizeof(g_idle_tasks));
 
-    g_idle_task.pid = 0;
-    g_idle_task.ppid = 0;
-    strncpy(g_idle_task.name, "idle", TASK_NAME_LEN - 1);
-    g_idle_task.state = TASK_RUNNING;
-    g_idle_task.kstack = _stack_bottom;
-    g_idle_task.kstack_size = (size_t)((uintptr_t)_stack_top - (uintptr_t)_stack_bottom);
-    g_idle_task.satp = vmm_kernel_satp();
-    g_idle_task.time_slice = DEFAULT_TIME_SLICE;
-    g_idle_task.parent = &g_idle_task;
-    strncpy(g_idle_task.cwd, "/", VFS_PATH_MAX - 1);
+    size_t bstack_size = (size_t)((uintptr_t)_stack_top - (uintptr_t)_stack_bottom);
+    sched_init_cpu_idle(0, _stack_bottom, bstack_size);
 
-    g_tasks[0] = &g_idle_task;
-    g_current = &g_idle_task;
+    g_tasks[0] = &g_idle_tasks[0];
     g_next_pid = 1;
     g_rr_cursor = 0;
     g_sched_ready = true;
@@ -284,7 +316,8 @@ bool sched_is_running(void) {
 }
 
 struct task_struct *task_current(void) {
-    return g_current;
+    struct cpu *c = mycpu();
+    return c ? c->current : NULL;
 }
 
 int kthread_create(const char *name, kthread_fn_t fn, void *arg) {
@@ -314,7 +347,7 @@ int kthread_create(const char *name, kthread_fn_t fn, void *arg) {
     t->context.ra = (uint64_t)(uintptr_t)kthread_bootstrap;
     t->context.sp = (uint64_t)((uintptr_t)kstack + TASK_KSTACK_SIZE);
 
-    int pid = enqueue_task(t);
+    int pid = enqueue_task(t, true);
     if (pid < 0) {
         destroy_task_resources(t);
         return -1;
@@ -411,7 +444,7 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
     t->context.ra = (uint64_t)(uintptr_t)user_bootstrap;
     t->context.sp = (uint64_t)(uintptr_t)tf;
 
-    int pid = enqueue_task(t);
+    int pid = enqueue_task(t, true);
     if (pid < 0) {
         for (int i = 0; i < MAX_FDS; i++) {
             task_fd_close(t, i);
@@ -419,12 +452,11 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
         destroy_task_resources(t);
         return -1;
     }
-    t->pgid = pid;
     return pid;
 }
 
 int task_fork(struct trap_frame *parent_tf, uintptr_t child_stack) {
-    struct task_struct *parent = g_current;
+    struct task_struct *parent = mycpu()->current;
     if (!parent || !parent->user_pgtbl || !parent_tf) {
         return -1;
     }
@@ -492,7 +524,7 @@ int task_fork(struct trap_frame *parent_tf, uintptr_t child_stack) {
     child->context.ra = (uint64_t)(uintptr_t)user_bootstrap;
     child->context.sp = (uint64_t)(uintptr_t)child_tf;
 
-    int pid = enqueue_task(child);
+    int pid = enqueue_task(child, false);
     if (pid < 0) {
         for (int i = 0; i < MAX_FDS; i++) {
             task_fd_close(child, i);
@@ -505,7 +537,7 @@ int task_fork(struct trap_frame *parent_tf, uintptr_t child_stack) {
 
 int task_execve(struct trap_frame *tf, const char *path, int argc, char *const argv[],
                 int envc, char *const envp[]) {
-    struct task_struct *cur = g_current;
+    struct task_struct *cur = mycpu()->current;
     if (!cur || !tf || !path) {
         return -1;
     }
@@ -578,31 +610,32 @@ int task_execve(struct trap_frame *tf, const char *path, int argc, char *const a
 }
 
 void task_exit(int code) {
-    if (!g_current || g_current == &g_idle_task) {
+    struct task_struct *cur = mycpu()->current;
+    if (!cur || cur == mycpu()->idle) {
         panic("task_exit: idle task cannot exit");
     }
 
     /* Close all open file descriptors before acquiring g_sched_lock */
     for (int i = 0; i < MAX_FDS; i++) {
-        task_fd_close(g_current, i);
+        task_fd_close(cur, i);
     }
 
     spin_lock(&g_sched_lock);
 
-    /* Reparent any surviving children to idle (PID 0) */
+    /* Reparent any surviving children to boot idle (PID 0) */
     for (int i = 1; i < MAX_TASKS; i++) {
         struct task_struct *c = g_tasks[i];
-        if (c && c->parent == g_current) {
-            c->parent = &g_idle_task;
+        if (c && c->parent == cur) {
+            c->parent = &g_idle_tasks[0];
             c->ppid = 0;
         }
     }
 
-    g_current->exit_code = code;
-    g_current->state = TASK_ZOMBIE;
-    if (g_current->parent && g_current->parent != &g_idle_task) {
-        g_current->parent->pending_signals |= (1U << SIGCHLD);
-        wakeup_locked(g_current->parent);
+    cur->exit_code = code;
+    cur->state = TASK_ZOMBIE;
+    if (cur->parent && cur->parent != &g_idle_tasks[0]) {
+        cur->parent->pending_signals |= (1U << SIGCHLD);
+        wakeup_locked(cur->parent);
     }
 
     schedule_locked();
@@ -610,7 +643,8 @@ void task_exit(int code) {
 }
 
 int task_wait_flags(int target_pid, int *exit_code, bool nohang) {
-    if (!g_sched_ready || !g_current) {
+    struct task_struct *cur = mycpu()->current;
+    if (!g_sched_ready || !cur) {
         return -1;
     }
 
@@ -620,7 +654,7 @@ int task_wait_flags(int target_pid, int *exit_code, bool nohang) {
 
         for (int i = 1; i < MAX_TASKS; i++) {
             struct task_struct *c = g_tasks[i];
-            if (!c || c->parent != g_current) {
+            if (!c || c->parent != cur) {
                 continue;
             }
             if (target_pid > 0 && c->pid != target_pid) {
@@ -651,11 +685,11 @@ int task_wait_flags(int target_pid, int *exit_code, bool nohang) {
             return 0;
         }
 
-        g_current->sleep_chan = g_current;
-        g_current->wake_tick = 0;
-        g_current->state = TASK_SLEEPING;
+        cur->sleep_chan = cur;
+        cur->wake_tick = 0;
+        cur->state = TASK_SLEEPING;
         schedule_locked();
-        g_current->sleep_chan = NULL;
+        cur->sleep_chan = NULL;
         spin_unlock(&g_sched_lock);
     }
 }
@@ -665,9 +699,9 @@ int task_wait(int target_pid, int *exit_code) {
 }
 
 uint16_t sched_task_count(void) {
-    uint16_t n = 0;
+    uint16_t n = (uint16_t)smp_online_count();
     spin_lock(&g_sched_lock);
-    for (int i = 0; i < MAX_TASKS; i++) {
+    for (int i = 1; i < MAX_TASKS; i++) {
         if (g_tasks[i]) {
             n++;
         }
@@ -686,29 +720,33 @@ void sched_yield(void) {
 }
 
 bool sched_on_tick(void) {
-    if (!g_sched_ready || !g_current) {
+    struct cpu *c = mycpu();
+    if (!g_sched_ready || !c || !c->current) {
         return false;
     }
 
     spin_lock(&g_sched_lock);
     uint64_t now = timer_get_ticks();
 
-    /* Wake tasks whose tick-based sleep has expired */
-    for (int i = 1; i < MAX_TASKS; i++) {
-        struct task_struct *t = g_tasks[i];
-        if (t && t->state == TASK_SLEEPING && t->wake_tick != 0 && now >= t->wake_tick) {
-            t->wake_tick = 0;
-            t->sleep_chan = NULL;
-            t->state = TASK_RUNNABLE;
+    /* Wake tasks whose tick-based sleep has expired (once per global tick on CPU 0) */
+    if (c->cpu_id == 0) {
+        for (int i = 1; i < MAX_TASKS; i++) {
+            struct task_struct *t = g_tasks[i];
+            if (t && t->state == TASK_SLEEPING && t->wake_tick != 0 && now >= t->wake_tick) {
+                t->wake_tick = 0;
+                t->sleep_chan = NULL;
+                t->state = TASK_RUNNABLE;
+            }
         }
     }
 
-    g_current->total_ticks++;
-    if (g_current->time_slice > 0U) {
-        g_current->time_slice--;
+    struct task_struct *cur = c->current;
+    cur->total_ticks++;
+    if (cur->time_slice > 0U) {
+        cur->time_slice--;
     }
 
-    bool should_preempt = (g_current->time_slice == 0U || g_current == &g_idle_task) &&
+    bool should_preempt = (cur->time_slice == 0U || cur == c->idle) &&
                           has_runnable_non_idle_locked();
     spin_unlock(&g_sched_lock);
 
@@ -716,7 +754,8 @@ bool sched_on_tick(void) {
 }
 
 void task_sleep_timeout(void *chan, struct spinlock *lk, uint64_t deadline_tick) {
-    if (!g_sched_ready || !g_current || g_current == &g_idle_task) {
+    struct task_struct *cur = mycpu()->current;
+    if (!g_sched_ready || !cur || cur == mycpu()->idle) {
         panic("task_sleep_timeout: invalid caller");
     }
 
@@ -727,12 +766,12 @@ void task_sleep_timeout(void *chan, struct spinlock *lk, uint64_t deadline_tick)
         }
     }
 
-    g_current->sleep_chan = chan;
-    g_current->wake_tick = deadline_tick;
-    g_current->state = TASK_SLEEPING;
+    cur->sleep_chan = chan;
+    cur->wake_tick = deadline_tick;
+    cur->state = TASK_SLEEPING;
     schedule_locked();
-    g_current->sleep_chan = NULL;
-    g_current->wake_tick = 0;
+    cur->sleep_chan = NULL;
+    cur->wake_tick = 0;
 
     if (lk != &g_sched_lock) {
         spin_unlock(&g_sched_lock);
@@ -764,11 +803,12 @@ void poll_notify(void) {
 }
 
 void poll_sleep_until(uint64_t expected_seq, uint64_t deadline_tick) {
-    if (!g_sched_ready || !g_current || g_current == &g_idle_task) {
+    struct task_struct *cur = mycpu()->current;
+    if (!g_sched_ready || !cur || cur == mycpu()->idle) {
         return;
     }
     spin_lock(&g_poll_lock);
-    if (g_poll_seq == expected_seq && !task_has_pending_signal(g_current)) {
+    if (g_poll_seq == expected_seq && !task_has_pending_signal(cur)) {
         if (deadline_tick == 0 || timer_get_ticks() < deadline_tick) {
             task_sleep_timeout(&g_poll_chan, &g_poll_lock, deadline_tick);
         }
@@ -783,10 +823,12 @@ void task_wakeup(void *chan) {
     spin_lock(&g_sched_lock);
     wakeup_locked(chan);
     spin_unlock(&g_sched_lock);
+    smp_send_resched_ipi_others();
 }
 
 void task_sleep_ticks(uint64_t ticks) {
-    if (!g_sched_ready || !g_current || g_current == &g_idle_task) {
+    struct task_struct *cur = mycpu()->current;
+    if (!g_sched_ready || !cur || cur == mycpu()->idle) {
         return;
     }
     if (ticks == 0) {
@@ -795,12 +837,12 @@ void task_sleep_ticks(uint64_t ticks) {
     }
 
     spin_lock(&g_sched_lock);
-    g_current->sleep_chan = &g_ticks_chan;
-    g_current->wake_tick = timer_get_ticks() + ticks;
-    g_current->state = TASK_SLEEPING;
+    cur->sleep_chan = &g_ticks_chan;
+    cur->wake_tick = timer_get_ticks() + ticks;
+    cur->state = TASK_SLEEPING;
     schedule_locked();
-    g_current->sleep_chan = NULL;
-    g_current->wake_tick = 0;
+    cur->sleep_chan = NULL;
+    cur->wake_tick = 0;
     spin_unlock(&g_sched_lock);
 }
 
@@ -811,7 +853,7 @@ void sched_reap_orphans(void) {
     spin_lock(&g_sched_lock);
     for (int i = 1; i < MAX_TASKS; i++) {
         struct task_struct *t = g_tasks[i];
-        if (t && t->state == TASK_ZOMBIE && t->parent == &g_idle_task) {
+        if (t && t->state == TASK_ZOMBIE && t->parent == &g_idle_tasks[0]) {
             reap[count++] = t;
             g_tasks[i] = NULL;
         }
@@ -825,7 +867,9 @@ void sched_reap_orphans(void) {
 
 void sched_idle_loop(void) {
     for (;;) {
-        sched_reap_orphans();
+        if (cpu_id() == 0) {
+            sched_reap_orphans();
+        }
         sched_yield();
 
         csr_clear(sstatus, SSTATUS_SIE);
@@ -840,6 +884,7 @@ void sched_idle_loop(void) {
 struct task_snapshot {
     int pid;
     int ppid;
+    int cpu;
     enum task_state state;
     uint64_t total_ticks;
     uint64_t switches;
@@ -875,23 +920,35 @@ static void fmt_append_u64(char *buf, size_t cap, size_t *pos, uint64_t val) {
     }
 }
 
-size_t sched_format_tasks(char *buf, size_t cap) {
-    struct task_snapshot snaps[MAX_TASKS];
+static size_t collect_task_snapshots(struct task_snapshot snaps[MAX_TASKS + MAX_CPUS]) {
     size_t count = 0;
-
-    if (!buf || cap == 0) {
-        return 0;
-    }
-    buf[0] = '\0';
+    int ncpus = smp_num_cpus();
 
     spin_lock(&g_sched_lock);
-    for (int i = 0; i < MAX_TASKS; i++) {
+    for (int cid = 0; cid < ncpus && cid < MAX_CPUS; cid++) {
+        struct cpu *c = smp_cpu(cid);
+        if (!c || !c->online) {
+            continue;
+        }
+        struct task_struct *t = &g_idle_tasks[cid];
+        snaps[count].pid = t->pid;
+        snaps[count].ppid = t->ppid;
+        snaps[count].cpu = cid;
+        snaps[count].state = t->state;
+        snaps[count].total_ticks = t->total_ticks;
+        snaps[count].switches = t->switches;
+        strncpy(snaps[count].name, t->name, TASK_NAME_LEN - 1);
+        snaps[count].name[TASK_NAME_LEN - 1] = '\0';
+        count++;
+    }
+    for (int i = 1; i < MAX_TASKS; i++) {
         struct task_struct *t = g_tasks[i];
         if (!t) {
             continue;
         }
         snaps[count].pid = t->pid;
         snaps[count].ppid = t->ppid;
+        snaps[count].cpu = t->last_cpu;
         snaps[count].state = t->state;
         snaps[count].total_ticks = t->total_ticks;
         snaps[count].switches = t->switches;
@@ -900,13 +957,26 @@ size_t sched_format_tasks(char *buf, size_t cap) {
         count++;
     }
     spin_unlock(&g_sched_lock);
+    return count;
+}
 
+size_t sched_format_tasks(char *buf, size_t cap) {
+    struct task_snapshot snaps[MAX_TASKS + MAX_CPUS];
+
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+
+    size_t count = collect_task_snapshots(snaps);
     size_t pos = 0;
-    fmt_append_str(buf, cap, &pos, "PID PPID STATE TICKS SWITCHES NAME\n");
+    fmt_append_str(buf, cap, &pos, "PID PPID CPU STATE TICKS SWITCHES NAME\n");
     for (size_t i = 0; i < count; i++) {
         fmt_append_u64(buf, cap, &pos, (uint64_t)snaps[i].pid);
         fmt_append_char(buf, cap, &pos, ' ');
         fmt_append_u64(buf, cap, &pos, (uint64_t)snaps[i].ppid);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_u64(buf, cap, &pos, (uint64_t)snaps[i].cpu);
         fmt_append_char(buf, cap, &pos, ' ');
         fmt_append_str(buf, cap, &pos, task_state_name(snaps[i].state));
         fmt_append_char(buf, cap, &pos, ' ');
@@ -921,30 +991,13 @@ size_t sched_format_tasks(char *buf, size_t cap) {
 }
 
 void sched_print_tasks(void) {
-    struct task_snapshot snaps[MAX_TASKS];
-    size_t count = 0;
+    struct task_snapshot snaps[MAX_TASKS + MAX_CPUS];
+    size_t count = collect_task_snapshots(snaps);
 
-    spin_lock(&g_sched_lock);
-    for (int i = 0; i < MAX_TASKS; i++) {
-        struct task_struct *t = g_tasks[i];
-        if (!t) {
-            continue;
-        }
-        snaps[count].pid = t->pid;
-        snaps[count].ppid = t->ppid;
-        snaps[count].state = t->state;
-        snaps[count].total_ticks = t->total_ticks;
-        snaps[count].switches = t->switches;
-        strncpy(snaps[count].name, t->name, TASK_NAME_LEN - 1);
-        snaps[count].name[TASK_NAME_LEN - 1] = '\0';
-        count++;
-    }
-    spin_unlock(&g_sched_lock);
-
-    kprintf("  PID   PPID     STATE    TICKS  SWITCHES  NAME\n");
+    kprintf("  PID   PPID  CPU     STATE    TICKS  SWITCHES  NAME\n");
     for (size_t i = 0; i < count; i++) {
-        kprintf("%5d  %5d  %8s  %7lu  %8lu  %s\n",
-                snaps[i].pid, snaps[i].ppid,
+        kprintf("%5d  %5d  %3d  %8s  %7lu  %8lu  %s\n",
+                snaps[i].pid, snaps[i].ppid, snaps[i].cpu,
                 task_state_name(snaps[i].state),
                 snaps[i].total_ticks, snaps[i].switches,
                 snaps[i].name);
@@ -980,14 +1033,18 @@ int task_kill(int pid, int sig) {
         }
     }
     spin_unlock(&g_sched_lock);
+    if (found == 0) {
+        smp_send_resched_ipi_others();
+    }
     return found;
 }
 
 int task_setpgid(int pid, int pgid) {
-    if (!g_sched_ready || !g_current) {
+    struct task_struct *cur = mycpu()->current;
+    if (!g_sched_ready || !cur) {
         return -1;
     }
-    int target = (pid == 0) ? g_current->pid : pid;
+    int target = (pid == 0) ? cur->pid : pid;
     if (pgid < 0) {
         return -1;
     }
@@ -1008,11 +1065,12 @@ int task_setpgid(int pid, int pgid) {
 }
 
 int task_getpgid(int pid) {
-    if (!g_sched_ready || !g_current) {
+    struct task_struct *cur = mycpu()->current;
+    if (!g_sched_ready || !cur) {
         return -1;
     }
     if (pid == 0) {
-        return g_current->pgid;
+        return cur->pgid;
     }
 
     spin_lock(&g_sched_lock);
@@ -1063,6 +1121,9 @@ int task_kill_pgrp(int pgrp, int sig) {
         }
     }
     spin_unlock(&g_sched_lock);
+    if (count > 0) {
+        smp_send_resched_ipi_others();
+    }
     return (count > 0) ? 0 : -1;
 }
 
@@ -1108,7 +1169,7 @@ bool task_should_terminate(const struct task_struct *t) {
 
 void task_check_signals(struct trap_frame *tf) {
     UNUSED(tf);
-    struct task_struct *cur = g_current;
+    struct task_struct *cur = mycpu()->current;
     if (!cur || !cur->user_pgtbl) {
         return;
     }

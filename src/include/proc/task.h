@@ -95,6 +95,7 @@ struct task_struct {
     uintptr_t clear_child_tid;
 
     uint32_t time_slice;
+    int last_cpu;
     uint64_t total_ticks;
     uint64_t switches;
 
@@ -110,6 +111,7 @@ struct task_struct {
 void switch_to(struct task_context *prev, struct task_context *next);
 
 void sched_init(void);
+void sched_init_cpu_idle(int cid, void *kstack, size_t kstack_size);
 bool sched_is_running(void);
 struct task_struct *task_current(void);
 
