@@ -8,7 +8,7 @@
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-misc gdb-multiarch
+sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-multiarch
 ```
 
 编译并启动内核：
@@ -29,7 +29,7 @@ make run
 - [x] 初始化项目仓库与开发计划书（RISC-V 64 + 类 Linux / POSIX 架构）
 - [x] Phase 0: 搭建构建系统与 S-Mode Hello Kernel（OpenSBI + NS16550A UART + `kprintf`）
 - [x] Phase 1: Trap 异常/中断机制、OpenSBI 时钟、PLIC 与 UART 中断交互控制台
-- [ ] Phase 2: 设备树（DTB）解析与 Sv39 虚拟内存管理
+- [x] Phase 2: 设备树（DTB）解析、PMM、Sv39 三级页表与 `kmalloc` 内核堆
 - [ ] Phase 3: 类 Linux 进程模型（`task_struct`）与多任务调度
 - [ ] Phase 4: VFS、ELF64 加载、U-Mode 与 Linux 兼容系统调用
 - [ ] Phase 5: Shell、VirtIO 磁盘驱动与 musl libc / BusyBox 适配

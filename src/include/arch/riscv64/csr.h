@@ -3,6 +3,10 @@
 
 #include "types.h"
 
+/* satp mode bits (RV64) */
+#define SATP_MODE_BARE (0UL << 60)
+#define SATP_MODE_SV39 (8UL << 60)
+
 /* sstatus bits */
 #define SSTATUS_SIE  (1UL << 1)  /* Supervisor Interrupt Enable */
 #define SSTATUS_SPIE (1UL << 5)  /* Previous SIE */

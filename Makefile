@@ -43,6 +43,10 @@ C_SRCS := \
 	src/arch/riscv64/trap.c \
 	src/drivers/uart.c \
 	src/drivers/plic.c \
+	src/mm/dtb.c \
+	src/mm/pmm.c \
+	src/mm/vmm.c \
+	src/mm/kmalloc.c \
 	src/lib/string.c \
 	src/lib/kprintf.c
 

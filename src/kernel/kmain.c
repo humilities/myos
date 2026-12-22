@@ -4,6 +4,10 @@
 #include "drivers/plic.h"
 #include "drivers/uart.h"
 #include "kprintf.h"
+#include "mm/dtb.h"
+#include "mm/kmalloc.h"
+#include "mm/pmm.h"
+#include "mm/vmm.h"
 #include "string.h"
 #include "types.h"
 
@@ -18,15 +22,20 @@ extern char _bss_start[];
 extern char _bss_end[];
 extern char _kernel_end[];
 
-#define CMD_BUF_SIZE 64U
+#define CMD_BUF_SIZE   64U
+#define VMM_TEST_VA    0xFFFFFFD000001000UL
+#define VMM_TEST_MAGIC 0xDEADBEEFCAFEBABEULL
+#define FAULT_TEST_VA  0xFFFFFFDF00000000UL
+
+static struct boot_mem_info g_mem_info;
 
 static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     long sbi_ver = sbi_get_spec_version();
     kprintf("\n");
-    kprintf("==============================================\n");
-    kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)       \n");
-    kprintf("   Phase 0 + Phase 1: Boot, Trap, Timer, PLIC \n");
-    kprintf("==============================================\n");
+    kprintf("==================================================\n");
+    kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
+    kprintf("   Phase 0-2: Boot, Trap, DTB, PMM, Sv39, Heap    \n");
+    kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
     kprintf("[boot] SBI spec    : v%ld.%ld\n", (sbi_ver >> 24) & 0x7FL, sbi_ver & 0xFFFFFFL);
@@ -37,12 +46,136 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("[mem ]   .bss      : %p - %p\n", _bss_start, _bss_end);
 }
 
+static void print_mem_status(void) {
+    struct pmm_stats pstats;
+    struct kmalloc_stats kstats;
+    pmm_get_stats(&pstats);
+    kmalloc_get_stats(&kstats);
+
+    kprintf("[dtb ] model       : %s (valid=%u)\n",
+            g_mem_info.model, g_mem_info.valid ? 1U : 0U);
+    kprintf("[dtb ] RAM         : 0x%016lx (%lu MiB)\n",
+            g_mem_info.ram_base, g_mem_info.ram_size / (1024UL * 1024UL));
+    kprintf("[dtb ] timebase    : %lu Hz\n", g_mem_info.timebase_freq);
+    kprintf("[dtb ] blob        : 0x%016lx (%lu bytes)\n",
+            g_mem_info.dtb_base, g_mem_info.dtb_size);
+    kprintf("[pmm ] pages       : total=%lu used=%lu free=%lu (%lu KiB free)\n",
+            pstats.total_pages, pstats.used_pages, pstats.free_pages,
+            pstats.free_pages * (PAGE_SIZE / 1024UL));
+    kprintf("[vmm ] satp        : 0x%016lx (Sv39 root=0x%016lx)\n",
+            csr_read(satp), (uint64_t)vmm_kernel_pagetable());
+    kprintf("[heap] bytes       : total=%lu used=%lu free=%lu blocks=%lu allocs=%lu frees=%lu\n",
+            (uint64_t)kstats.total_bytes, (uint64_t)kstats.used_bytes,
+            (uint64_t)kstats.free_bytes, (uint64_t)kstats.block_count,
+            (uint64_t)kstats.alloc_count, (uint64_t)kstats.free_count);
+}
+
+static void mm_self_test(void) {
+    struct pmm_stats p_before, p_after;
+    struct kmalloc_stats k_before, k_after;
+
+    kprintf("[test] running mm self-test...\n");
+
+    /* 1. PMM alloc/free round-trip */
+    pmm_get_stats(&p_before);
+    void *p1 = pmm_alloc_page();
+    void *p2 = pmm_alloc_page();
+    void *p3 = pmm_alloc_pages(3);
+    if (!p1 || !p2 || !p3 || p1 == p2 || p1 == p3 || p2 == p3) {
+        panic("mmtest: PMM allocation failed");
+    }
+    if (((uintptr_t)p1 & (PAGE_SIZE - 1UL)) != 0 ||
+        ((uintptr_t)p2 & (PAGE_SIZE - 1UL)) != 0 ||
+        ((uintptr_t)p3 & (PAGE_SIZE - 1UL)) != 0) {
+        panic("mmtest: PMM returned unaligned page");
+    }
+    pmm_free_page(p1);
+    pmm_free_page(p2);
+    pmm_free_pages(p3, 3);
+    pmm_get_stats(&p_after);
+    if (p_after.free_pages != p_before.free_pages) {
+        panic("mmtest: PMM leak (%lu -> %lu)", p_before.free_pages, p_after.free_pages);
+    }
+
+    /* 2. VMM map / translate / direct-map alias / unmap */
+    pagetable_t kpt = vmm_kernel_pagetable();
+    void *test_pa_ptr = pmm_alloc_page();
+    if (!test_pa_ptr) {
+        panic("mmtest: VMM test page alloc failed");
+    }
+    uintptr_t test_pa = (uintptr_t)test_pa_ptr;
+    vmm_map_page(kpt, VMM_TEST_VA, test_pa, PTE_R | PTE_W);
+    vmm_flush_tlb_page(VMM_TEST_VA);
+
+    uintptr_t translated = vmm_translate(kpt, VMM_TEST_VA);
+    if (translated != test_pa) {
+        panic("mmtest: VMM translate mismatch 0x%016lx != 0x%016lx",
+              (uint64_t)translated, (uint64_t)test_pa);
+    }
+
+    volatile uint64_t *va_ptr = (volatile uint64_t *)VMM_TEST_VA;
+    volatile uint64_t *dm_ptr = (volatile uint64_t *)(KERNEL_DIRECT_MAP_BASE + test_pa);
+    *va_ptr = VMM_TEST_MAGIC;
+    if (*va_ptr != VMM_TEST_MAGIC || *dm_ptr != VMM_TEST_MAGIC) {
+        panic("mmtest: VMM readback mismatch (va=0x%016lx dm=0x%016lx)",
+              *va_ptr, *dm_ptr);
+    }
+
+    vmm_unmap_page(kpt, VMM_TEST_VA);
+    if (vmm_translate(kpt, VMM_TEST_VA) != 0) {
+        panic("mmtest: VMM unmap failed");
+    }
+    pmm_free_page(test_pa_ptr);
+
+    /* 3. kmalloc / kcalloc / krealloc / kfree / coalescing */
+    kmalloc_get_stats(&k_before);
+    uint8_t *a = (uint8_t *)kmalloc(24);
+    uint64_t *b = (uint64_t *)kcalloc(8, sizeof(uint64_t));
+    if (!a || !b) {
+        panic("mmtest: kmalloc/kcalloc returned NULL");
+    }
+    if (((uintptr_t)a & 15UL) != 0 || ((uintptr_t)b & 15UL) != 0) {
+        panic("mmtest: heap pointer not 16-byte aligned");
+    }
+    for (int i = 0; i < 8; i++) {
+        if (b[i] != 0ULL) {
+            panic("mmtest: kcalloc memory not zeroed");
+        }
+    }
+    for (uint8_t i = 0; i < 24; i++) {
+        a[i] = (uint8_t)(0xA0U + i);
+    }
+
+    uint8_t *c = (uint8_t *)krealloc(a, 128);
+    if (!c) {
+        panic("mmtest: krealloc returned NULL");
+    }
+    for (uint8_t i = 0; i < 24; i++) {
+        if (c[i] != (uint8_t)(0xA0U + i)) {
+            panic("mmtest: krealloc data mismatch at %u", i);
+        }
+    }
+    kfree(c);
+    kfree(b);
+
+    kmalloc_get_stats(&k_after);
+    if (k_after.used_bytes != k_before.used_bytes) {
+        panic("mmtest: heap leak (%lu -> %lu used)",
+              (uint64_t)k_before.used_bytes, (uint64_t)k_after.used_bytes);
+    }
+
+    kprintf("[test] mm self-test passed!\n");
+}
+
 static void print_help(void) {
-    kprintf("Available Phase 1 debug commands:\n");
+    kprintf("Available debug commands:\n");
     kprintf("  help      - Show this help message\n");
     kprintf("  ticks     - Show timer tick count and uptime\n");
     kprintf("  regs      - Inspect S-Mode CSR registers\n");
+    kprintf("  mem       - Show DTB, PMM, Sv39, and heap status\n");
+    kprintf("  mmtest    - Run PMM / Sv39 / kmalloc self-test\n");
     kprintf("  ebreak    - Trigger a recoverable ebreak exception\n");
+    kprintf("  fault     - Trigger an Sv39 load page fault\n");
     kprintf("  panic     - Trigger a test kernel panic\n");
     kprintf("  halt      - Shut down via OpenSBI\n");
 }
@@ -60,10 +193,19 @@ static void run_command(const char *cmd) {
         kprintf("sstatus = 0x%016lx\n", csr_read(sstatus));
         kprintf("sie     = 0x%016lx\n", csr_read(sie));
         kprintf("stvec   = 0x%016lx\n", csr_read(stvec));
+        kprintf("satp    = 0x%016lx\n", csr_read(satp));
         kprintf("time    = %lu\n", rdtime());
+    } else if (strcmp(cmd, "mem") == 0) {
+        print_mem_status();
+    } else if (strcmp(cmd, "mmtest") == 0) {
+        mm_self_test();
     } else if (strcmp(cmd, "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
+    } else if (strcmp(cmd, "fault") == 0) {
+        kprintf("[test] reading unmapped address 0x%016lx...\n", FAULT_TEST_VA);
+        volatile uint64_t val = *(volatile uint64_t *)FAULT_TEST_VA;
+        UNUSED(val);
     } else if (strcmp(cmd, "panic") == 0) {
         panic("Manual panic triggered from debug console");
     } else if (strcmp(cmd, "halt") == 0 || strcmp(cmd, "poweroff") == 0) {
@@ -78,17 +220,12 @@ static void debug_console_loop(void) {
     char cmd[CMD_BUF_SIZE];
     size_t len = 0;
 
-    kprintf("\nType 'help' for Phase 1 debug commands.\n");
+    kprintf("\nType 'help' for debug commands.\n");
     kprintf("myos> ");
 
     for (;;) {
         int ch = uart_rx_pop();
         if (ch < 0) {
-            /*
-             * Atomically check RX buffer with SIE disabled before wfi to avoid
-             * missed wakeups; wfi still wakes when an enabled interrupt in sie
-             * becomes pending, and re-enabling SIE immediately services it.
-             */
             csr_clear(sstatus, SSTATUS_SIE);
             if (!uart_has_rx()) {
                 __asm__ volatile("wfi");
@@ -122,10 +259,33 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
     uart_init();
     print_banner(hartid, dtb_addr);
 
-    /* Phase 1: Trap vector, PLIC external IRQ, and SBI timer IRQ */
+    /* Install trap vector early so any fault during paging enable is reported */
     trap_init(hartid);
     kprintf("[init] trap vector installed (stvec=0x%016lx)\n", csr_read(stvec));
 
+    /* Phase 2: DTB discovery, PMM, Sv39 paging, and kernel heap */
+    dtb_parse(dtb_addr, &g_mem_info);
+    kprintf("[init] DTB parsed: model='%s' ram=0x%016lx (%lu MiB) dtb=%lu B valid=%u\n",
+            g_mem_info.model, g_mem_info.ram_base,
+            g_mem_info.ram_size / (1024UL * 1024UL),
+            g_mem_info.dtb_size, g_mem_info.valid ? 1U : 0U);
+
+    pmm_init(&g_mem_info);
+    struct pmm_stats pstats;
+    pmm_get_stats(&pstats);
+    kprintf("[init] PMM ready: %lu/%lu pages free (%lu KiB)\n",
+            pstats.free_pages, pstats.total_pages,
+            pstats.free_pages * (PAGE_SIZE / 1024UL));
+
+    vmm_init(&g_mem_info);
+    kprintf("[init] Sv39 paging enabled (satp=0x%016lx)\n", csr_read(satp));
+
+    kmalloc_init();
+    struct kmalloc_stats kstats;
+    kmalloc_get_stats(&kstats);
+    kprintf("[init] kernel heap ready (%lu bytes available)\n", (uint64_t)kstats.free_bytes);
+
+    /* Phase 1: PLIC external IRQ and SBI timer IRQ */
     plic_init();
     plic_init_hart(hartid);
     plic_enable_irq(hartid, UART0_IRQ, 1U);
@@ -140,10 +300,12 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("[init] S-Mode interrupts enabled (sstatus=0x%016lx, sie=0x%016lx)\n",
             csr_read(sstatus), csr_read(sie));
 
-    /* Quick self-test: verify synchronous exception capture & recovery */
+    /* Boot self-tests */
     kprintf("[test] triggering ebreak self-test...\n");
     __asm__ volatile("ebreak");
     kprintf("[test] ebreak self-test passed!\n");
+
+    mm_self_test();
 
     debug_console_loop();
 }

@@ -30,7 +30,7 @@
 ```bash
 # Ubuntu / Debian 示例
 sudo apt update
-sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-misc gdb-multiarch device-tree-compiler git
+sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-multiarch device-tree-compiler git
 ```
 
 > 注：如果使用 `gcc-riscv64-linux-gnu`，编译内核时加上 `-ffreestanding -nostdlib -mcmodel=medany` 即可独立构建裸机内核；后续编译用户态测试程序也能直接复用同一套工具链。
@@ -55,11 +55,11 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-misc gdb-m
 
 ### Phase 2：掌控内存 —— DTB 解析与 Sv39 虚拟内存（预计 2 周）
 **目标**：动态探测物理内存，建立 RISC-V Sv39 三级分页机制。
-- [ ] 编写简易 **DTB（Flattened Device Tree）** 解析器，从 OpenSBI 传入的设备树中读取真实物理内存范围（`memory` 节点）。
-- [ ] 实现 **PMM**（物理页框分配器，4KB 页大小，可用位图或空闲链表）。
-- [ ] 实现 **Sv39 三级页表**（VPN[2] -> VPN[1] -> VPN[0]），映射内核代码/数据段、UART/PLIC MMIO 区域与物理内存直接映射区。
-- [ ] 写入 `satp` 寄存器开启分页，执行 `sfence.vma` 刷新 TLB。
-- [ ] 实现内核堆分配器（`kmalloc` / `kfree`）。
+- [x] 编写简易 **DTB（Flattened Device Tree）** 解析器，从 OpenSBI 传入的设备树中读取真实物理内存范围（`memory` 节点）。
+- [x] 实现 **PMM**（物理页框分配器，4KB 页大小，可用位图或空闲链表）。
+- [x] 实现 **Sv39 三级页表**（VPN[2] -> VPN[1] -> VPN[0]），映射内核代码/数据段、UART/PLIC MMIO 区域与物理内存直接映射区。
+- [x] 写入 `satp` 寄存器开启分页，执行 `sfence.vma` 刷新 TLB。
+- [x] 实现内核堆分配器（`kmalloc` / `kfree`）。
 
 ### Phase 3：动起来 —— 类 Linux 进程模型与调度（预计 2~3 周）
 **目标**：实现多任务并发调度，为后续 `fork` / `execve` 打好基础。
