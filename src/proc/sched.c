@@ -19,6 +19,9 @@ static int g_next_pid = 1;
 static int g_rr_cursor = 0;
 static int g_ticks_chan;
 static volatile int g_fg_pid = -1;
+static struct spinlock g_poll_lock = SPINLOCK_INIT("poll");
+static volatile uint64_t g_poll_seq = 0;
+static int g_poll_chan;
 
 static const char *task_state_name(enum task_state st) {
     switch (st) {
@@ -344,10 +347,19 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
         return -1;
     }
 
+    static const char *const default_env[] = {
+        "TERM=xterm-256color",
+        "PATH=/bin",
+        "HOME=/tmp",
+        "LINES=24",
+        "COLUMNS=80",
+    };
+
     uintptr_t user_sp = 0;
     uintptr_t argv_uptr = 0;
-    if (elf_setup_user_stack(user_pt, argc, argv, 0, NULL, &res, path,
-                             &user_sp, &argv_uptr) != 0) {
+    if (elf_setup_user_stack(user_pt, argc, argv,
+                             (int)ARRAY_SIZE(default_env), (char *const *)default_env,
+                             &res, path, &user_sp, &argv_uptr) != 0) {
         vmm_destroy_user_pagetable(user_pt);
         return -1;
     }
@@ -542,6 +554,11 @@ int task_execve(struct trap_frame *tf, const char *path, int argc, char *const a
     cur->mmap_next = USER_MMAP_BASE;
     cur->fpu_used = false;
     memset(&cur->fpu, 0, sizeof(cur->fpu));
+    for (int i = 0; i < 32; i++) {
+        if (cur->sig_handlers[i] != SIG_DFL && cur->sig_handlers[i] != SIG_IGN) {
+            cur->sig_handlers[i] = SIG_DFL;
+        }
+    }
     strncpy(cur->name, path_basename(resolved), TASK_NAME_LEN - 1);
     cur->name[TASK_NAME_LEN - 1] = '\0';
     strncpy(cur->exec_path, resolved, VFS_PATH_MAX - 1);
@@ -698,9 +715,9 @@ bool sched_on_tick(void) {
     return should_preempt;
 }
 
-void task_sleep(void *chan, struct spinlock *lk) {
+void task_sleep_timeout(void *chan, struct spinlock *lk, uint64_t deadline_tick) {
     if (!g_sched_ready || !g_current || g_current == &g_idle_task) {
-        panic("task_sleep: invalid caller");
+        panic("task_sleep_timeout: invalid caller");
     }
 
     if (lk != &g_sched_lock) {
@@ -711,7 +728,7 @@ void task_sleep(void *chan, struct spinlock *lk) {
     }
 
     g_current->sleep_chan = chan;
-    g_current->wake_tick = 0;
+    g_current->wake_tick = deadline_tick;
     g_current->state = TASK_SLEEPING;
     schedule_locked();
     g_current->sleep_chan = NULL;
@@ -723,6 +740,40 @@ void task_sleep(void *chan, struct spinlock *lk) {
             spin_lock(lk);
         }
     }
+}
+
+void task_sleep(void *chan, struct spinlock *lk) {
+    task_sleep_timeout(chan, lk, 0);
+}
+
+uint64_t poll_get_seq(void) {
+    spin_lock(&g_poll_lock);
+    uint64_t seq = g_poll_seq;
+    spin_unlock(&g_poll_lock);
+    return seq;
+}
+
+void poll_notify(void) {
+    if (!g_sched_ready) {
+        return;
+    }
+    spin_lock(&g_poll_lock);
+    g_poll_seq++;
+    spin_unlock(&g_poll_lock);
+    task_wakeup(&g_poll_chan);
+}
+
+void poll_sleep_until(uint64_t expected_seq, uint64_t deadline_tick) {
+    if (!g_sched_ready || !g_current || g_current == &g_idle_task) {
+        return;
+    }
+    spin_lock(&g_poll_lock);
+    if (g_poll_seq == expected_seq && !task_has_pending_signal(g_current)) {
+        if (deadline_tick == 0 || timer_get_ticks() < deadline_tick) {
+            task_sleep_timeout(&g_poll_chan, &g_poll_lock, deadline_tick);
+        }
+    }
+    spin_unlock(&g_poll_lock);
 }
 
 void task_wakeup(void *chan) {
@@ -795,6 +846,80 @@ struct task_snapshot {
     char name[TASK_NAME_LEN];
 };
 
+static void fmt_append_char(char *buf, size_t cap, size_t *pos, char c) {
+    if (*pos + 1 < cap) {
+        buf[(*pos)++] = c;
+        buf[*pos] = '\0';
+    }
+}
+
+static void fmt_append_str(char *buf, size_t cap, size_t *pos, const char *s) {
+    while (*s) {
+        fmt_append_char(buf, cap, pos, *s++);
+    }
+}
+
+static void fmt_append_u64(char *buf, size_t cap, size_t *pos, uint64_t val) {
+    char tmp[24];
+    int i = 0;
+    if (val == 0) {
+        fmt_append_char(buf, cap, pos, '0');
+        return;
+    }
+    while (val > 0) {
+        tmp[i++] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    }
+    while (i > 0) {
+        fmt_append_char(buf, cap, pos, tmp[--i]);
+    }
+}
+
+size_t sched_format_tasks(char *buf, size_t cap) {
+    struct task_snapshot snaps[MAX_TASKS];
+    size_t count = 0;
+
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+
+    spin_lock(&g_sched_lock);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        struct task_struct *t = g_tasks[i];
+        if (!t) {
+            continue;
+        }
+        snaps[count].pid = t->pid;
+        snaps[count].ppid = t->ppid;
+        snaps[count].state = t->state;
+        snaps[count].total_ticks = t->total_ticks;
+        snaps[count].switches = t->switches;
+        strncpy(snaps[count].name, t->name, TASK_NAME_LEN - 1);
+        snaps[count].name[TASK_NAME_LEN - 1] = '\0';
+        count++;
+    }
+    spin_unlock(&g_sched_lock);
+
+    size_t pos = 0;
+    fmt_append_str(buf, cap, &pos, "PID PPID STATE TICKS SWITCHES NAME\n");
+    for (size_t i = 0; i < count; i++) {
+        fmt_append_u64(buf, cap, &pos, (uint64_t)snaps[i].pid);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_u64(buf, cap, &pos, (uint64_t)snaps[i].ppid);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_str(buf, cap, &pos, task_state_name(snaps[i].state));
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_u64(buf, cap, &pos, snaps[i].total_ticks);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_u64(buf, cap, &pos, snaps[i].switches);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_str(buf, cap, &pos, snaps[i].name);
+        fmt_append_char(buf, cap, &pos, '\n');
+    }
+    return pos;
+}
+
 void sched_print_tasks(void) {
     struct task_snapshot snaps[MAX_TASKS];
     size_t count = 0;
@@ -858,7 +983,90 @@ int task_kill(int pid, int sig) {
     return found;
 }
 
-bool task_should_terminate(const struct task_struct *t) {
+int task_setpgid(int pid, int pgid) {
+    if (!g_sched_ready || !g_current) {
+        return -1;
+    }
+    int target = (pid == 0) ? g_current->pid : pid;
+    if (pgid < 0) {
+        return -1;
+    }
+    int new_pgid = (pgid == 0) ? target : pgid;
+
+    spin_lock(&g_sched_lock);
+    int rc = -1;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task_struct *t = g_tasks[i];
+        if (t && t->pid == target && t->state != TASK_ZOMBIE) {
+            t->pgid = new_pgid;
+            rc = 0;
+            break;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+    return rc;
+}
+
+int task_getpgid(int pid) {
+    if (!g_sched_ready || !g_current) {
+        return -1;
+    }
+    if (pid == 0) {
+        return g_current->pgid;
+    }
+
+    spin_lock(&g_sched_lock);
+    int pgid = -1;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task_struct *t = g_tasks[i];
+        if (t && t->pid == pid && t->state != TASK_ZOMBIE) {
+            pgid = t->pgid;
+            break;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+    return pgid;
+}
+
+int task_kill_pgrp(int pgrp, int sig) {
+    if (!g_sched_ready || sig <= 0 || sig >= 32 || pgrp <= 0) {
+        return -1;
+    }
+
+    int count = 0;
+    spin_lock(&g_sched_lock);
+    for (int i = 1; i < MAX_TASKS; i++) {
+        struct task_struct *t = g_tasks[i];
+        if (t && t->user_pgtbl && t->state != TASK_ZOMBIE && t->pgid == pgrp) {
+            t->pending_signals |= (1U << sig);
+            if (t->state == TASK_SLEEPING && sig != SIGCHLD) {
+                t->sleep_chan = NULL;
+                t->wake_tick = 0;
+                t->state = TASK_RUNNABLE;
+            }
+            count++;
+        }
+    }
+    if (count == 0) {
+        for (int i = 1; i < MAX_TASKS; i++) {
+            struct task_struct *t = g_tasks[i];
+            if (t && t->user_pgtbl && t->state != TASK_ZOMBIE && t->pid == pgrp) {
+                t->pending_signals |= (1U << sig);
+                if (t->state == TASK_SLEEPING && sig != SIGCHLD) {
+                    t->sleep_chan = NULL;
+                    t->wake_tick = 0;
+                    t->state = TASK_RUNNABLE;
+                }
+                count++;
+                break;
+            }
+        }
+    }
+    spin_unlock(&g_sched_lock);
+    return (count > 0) ? 0 : -1;
+}
+
+bool task_has_pending_signal(const struct task_struct *t) {
     if (!t || !t->user_pgtbl) {
         return false;
     }
@@ -870,6 +1078,29 @@ bool task_should_terminate(const struct task_struct *t) {
         return true;
     }
     if ((pend & (1U << SIGTERM)) && t->sig_handlers[SIGTERM] != SIG_IGN) {
+        return true;
+    }
+    if ((pend & (1U << SIGQUIT)) && t->sig_handlers[SIGQUIT] != SIG_IGN) {
+        return true;
+    }
+    return false;
+}
+
+bool task_should_terminate(const struct task_struct *t) {
+    if (!t || !t->user_pgtbl) {
+        return false;
+    }
+    uint32_t pend = t->pending_signals;
+    if (pend & (1U << SIGKILL)) {
+        return true;
+    }
+    if ((pend & (1U << SIGINT)) && t->sig_handlers[SIGINT] == SIG_DFL) {
+        return true;
+    }
+    if ((pend & (1U << SIGTERM)) && t->sig_handlers[SIGTERM] == SIG_DFL) {
+        return true;
+    }
+    if ((pend & (1U << SIGQUIT)) && t->sig_handlers[SIGQUIT] == SIG_DFL) {
         return true;
     }
     return false;
@@ -891,12 +1122,18 @@ void task_check_signals(struct trap_frame *tf) {
         fatal_sig = SIGKILL;
     } else if (cur->pending_signals & (1U << SIGINT)) {
         cur->pending_signals &= ~(1U << SIGINT);
-        if (cur->sig_handlers[SIGINT] != SIG_IGN) {
+        if (cur->sig_handlers[SIGINT] == SIG_DFL) {
             fatal_sig = SIGINT;
+        }
+        /* SIG_IGN or user handler: consume without killing; syscall returns -EINTR */
+    } else if (cur->pending_signals & (1U << SIGQUIT)) {
+        cur->pending_signals &= ~(1U << SIGQUIT);
+        if (cur->sig_handlers[SIGQUIT] == SIG_DFL) {
+            fatal_sig = SIGQUIT;
         }
     } else if (cur->pending_signals & (1U << SIGTERM)) {
         cur->pending_signals &= ~(1U << SIGTERM);
-        if (cur->sig_handlers[SIGTERM] != SIG_IGN) {
+        if (cur->sig_handlers[SIGTERM] == SIG_DFL) {
             fatal_sig = SIGTERM;
         }
     }

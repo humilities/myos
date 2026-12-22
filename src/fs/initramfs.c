@@ -168,7 +168,8 @@ void initramfs_init(void) {
             "uniq", "seq", "expr", "stat", "free", "sleep", "env", "true",
             "false", "vi", "find", "tr", "cut", "md5sum", "sha256sum",
             "mkdir", "rm", "mv", "cp", "dirname", "basename", "pwd", "id",
-            "whoami", "yes", "test", "[", "printf", "touch", "tee"
+            "whoami", "yes", "test", "[", "printf", "touch", "tee",
+            "less", "more", "stty", "clear", "reset", "resize", "tty", "watch"
         };
         size_t alias_cnt = 0;
         for (size_t i = 0; i < ARRAY_SIZE(applets); i++) {

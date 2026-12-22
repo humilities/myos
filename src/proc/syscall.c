@@ -1,6 +1,7 @@
 #include "proc/syscall.h"
 #include "arch/riscv64/csr.h"
 #include "arch/riscv64/trap.h"
+#include "drivers/tty.h"
 #include "fs/pipe.h"
 #include "fs/vfs.h"
 #include "kprintf.h"
@@ -32,16 +33,14 @@
 
 #define WNOHANG 1
 
-/* Linux ioctl numbers */
-#define TCGETS     0x5401UL
-#define TCSETS     0x5402UL
-#define TCSETSW    0x5403UL
-#define TCSETSF    0x5404UL
-#define TIOCGPGRP  0x540FUL
-#define TIOCSPGRP  0x5410UL
-#define TIOCGWINSZ 0x5413UL
-
 #define CLONE_SETTLS 0x00080000UL
+
+struct kernel_sigaction {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+};
 
 /* Linux RISC-V64 struct stat (asm-generic/stat.h, 128 bytes) */
 struct linux_stat {
@@ -101,13 +100,6 @@ struct linux_sysinfo {
     uint64_t freehigh;
     uint32_t mem_unit;
     uint8_t  _f[4];
-};
-
-struct linux_winsize {
-    uint16_t ws_row;
-    uint16_t ws_col;
-    uint16_t ws_xpixel;
-    uint16_t ws_ypixel;
 };
 
 struct linux_pollfd {
@@ -310,58 +302,10 @@ static int64_t sys_ioctl(int fd, uint64_t req, uintptr_t argp) {
     if (!f) {
         return -EBADF;
     }
-    if (f->vnode->type != VNODE_CHARDEV) {
+    if (f->vnode->type != VNODE_CHARDEV || f->vnode->ops != tty_vfs_ops()) {
         return -ENOTTY;
     }
-
-    switch (req) {
-        case TCGETS: {
-            if (argp != 0) {
-                uint8_t termios[44];
-                memset(termios, 0, sizeof(termios));
-                /* Set minimal sane defaults: ICRNL (0x100), OPOST|ONLCR (0x5), ECHO|ICANON (0xA) */
-                uint32_t iflag = 0x100U, oflag = 0x5U, cflag = 0xBFU, lflag = 0x0AU;
-                memcpy(termios + 0, &iflag, 4);
-                memcpy(termios + 4, &oflag, 4);
-                memcpy(termios + 8, &cflag, 4);
-                memcpy(termios + 12, &lflag, 4);
-                if (copy_to_user(cur->user_pgtbl, argp, termios, sizeof(termios)) != 0) {
-                    return -EFAULT;
-                }
-            }
-            return 0;
-        }
-        case TCSETS:
-        case TCSETSW:
-        case TCSETSF:
-            return 0;
-        case TIOCGWINSZ: {
-            struct linux_winsize ws = { .ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0 };
-            if (copy_to_user(cur->user_pgtbl, argp, &ws, sizeof(ws)) != 0) {
-                return -EFAULT;
-            }
-            return 0;
-        }
-        case TIOCGPGRP: {
-            int pgrp = (sched_get_fg_pid() > 0) ? sched_get_fg_pid() : cur->pgid;
-            if (copy_to_user(cur->user_pgtbl, argp, &pgrp, sizeof(pgrp)) != 0) {
-                return -EFAULT;
-            }
-            return 0;
-        }
-        case TIOCSPGRP: {
-            int pgrp = 0;
-            if (copy_from_user(cur->user_pgtbl, &pgrp, argp, sizeof(pgrp)) != 0) {
-                return -EFAULT;
-            }
-            if (pgrp > 0) {
-                sched_set_fg_pid(pgrp);
-            }
-            return 0;
-        }
-        default:
-            return -ENOTTY;
-    }
+    return (int64_t)tty_ioctl(req, argp, cur->user_pgtbl, cur->pgid);
 }
 
 static int64_t sys_pipe2(uintptr_t fds_uptr) {
@@ -432,10 +376,10 @@ static int64_t sys_ftruncate(int fd, int64_t length) {
     if (!f) {
         return -EBADF;
     }
-    if (length == 0 && f->vnode->ops && f->vnode->ops->truncate) {
-        return (f->vnode->ops->truncate(f->vnode) == 0) ? 0 : -EINVAL;
+    if (length < 0) {
+        return -EINVAL;
     }
-    return -EINVAL;
+    return (vfs_ftruncate(f->vnode, (size_t)length) == 0) ? 0 : -EINVAL;
 }
 
 static int64_t sys_faccessat(int dirfd, uintptr_t path_uptr) {
@@ -542,6 +486,13 @@ static int64_t sys_read(int fd, uintptr_t buf_uptr, size_t count) {
         return 0;
     }
 
+    if ((f->flags & O_NONBLOCK) &&
+        (f->vnode->type == VNODE_CHARDEV || f->vnode->type == VNODE_PIPE)) {
+        if ((vfs_poll(f, POLLIN) & (POLLIN | POLLHUP)) == 0) {
+            return -EAGAIN;
+        }
+    }
+
     uint8_t kbuf[256];
     size_t done = 0;
 
@@ -552,7 +503,7 @@ static int64_t sys_read(int fd, uintptr_t buf_uptr, size_t count) {
         }
         ssize_t n = vfs_read(f, kbuf, chunk);
         if (n < 0) {
-            return (done > 0) ? (int64_t)done : -EINVAL;
+            return (done > 0) ? (int64_t)done : (int64_t)n;
         }
         if (n == 0) {
             break;
@@ -660,26 +611,189 @@ static int64_t sys_writev(int fd, uintptr_t iov_uptr, int iovcnt) {
     return total;
 }
 
-static int64_t sys_ppoll(uintptr_t fds_uptr, size_t nfds) {
+static uint64_t timespec_to_ticks_ceil(const struct linux_timespec *ts) {
+    if (ts->tv_sec <= 0 && ts->tv_nsec <= 0) {
+        return 0;
+    }
+    uint64_t ns_per_tick = 1000000000ULL / TIMER_FREQ_HZ;
+    uint64_t ticks = (uint64_t)ts->tv_sec * TIMER_FREQ_HZ;
+    if (ts->tv_nsec > 0) {
+        ticks += ((uint64_t)ts->tv_nsec + ns_per_tick - 1ULL) / ns_per_tick;
+    }
+    return ticks;
+}
+
+static int64_t do_poll(struct linux_pollfd *pfds, size_t nfds,
+                       bool has_timeout, uint64_t wait_ticks) {
     struct task_struct *cur = task_current();
-    int64_t ready = 0;
-    for (size_t i = 0; i < nfds && i < MAX_FDS; i++) {
-        struct linux_pollfd pfd;
-        if (copy_from_user(cur->user_pgtbl, &pfd,
-                           fds_uptr + i * sizeof(pfd), sizeof(pfd)) != 0) {
+    uint64_t deadline = has_timeout ? (timer_get_ticks() + wait_ticks) : 0;
+
+    for (;;) {
+        uint64_t seq = poll_get_seq();
+        int64_t ready = 0;
+
+        for (size_t i = 0; i < nfds; i++) {
+            pfds[i].revents = 0;
+            if (pfds[i].fd < 0) {
+                continue;
+            }
+            struct file *f = task_fd_get(cur, pfds[i].fd);
+            if (!f) {
+                pfds[i].revents = POLLNVAL;
+                ready++;
+                continue;
+            }
+            short want = (short)(pfds[i].events | POLLERR | POLLHUP);
+            short rev = vfs_poll(f, want);
+            pfds[i].revents = rev;
+            if (rev != 0) {
+                ready++;
+            }
+        }
+
+        if (ready > 0) {
+            return ready;
+        }
+        if (task_has_pending_signal(cur)) {
+            return -EINTR;
+        }
+        if (has_timeout && (wait_ticks == 0 || timer_get_ticks() >= deadline)) {
+            return 0;
+        }
+        poll_sleep_until(seq, has_timeout ? deadline : 0);
+    }
+}
+
+static int64_t sys_ppoll(uintptr_t fds_uptr, size_t nfds,
+                         uintptr_t tmo_uptr, uintptr_t sigmask_uptr) {
+    UNUSED(sigmask_uptr);
+    struct task_struct *cur = task_current();
+    if (nfds > MAX_FDS) {
+        return -EINVAL;
+    }
+
+    bool has_timeout = false;
+    uint64_t wait_ticks = 0;
+    if (tmo_uptr != 0) {
+        struct linux_timespec ts;
+        if (copy_from_user(cur->user_pgtbl, &ts, tmo_uptr, sizeof(ts)) != 0) {
             return -EFAULT;
         }
-        pfd.revents = 0;
-        if (task_fd_get(cur, pfd.fd)) {
-            pfd.revents = (int16_t)(pfd.events & 0x0005); /* POLLIN | POLLOUT */
-            if (pfd.revents) ready++;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) {
+            return -EINVAL;
         }
-        if (copy_to_user(cur->user_pgtbl,
-                         fds_uptr + i * sizeof(pfd), &pfd, sizeof(pfd)) != 0) {
+        has_timeout = true;
+        wait_ticks = timespec_to_ticks_ceil(&ts);
+    }
+
+    struct linux_pollfd pfds[MAX_FDS];
+    if (nfds > 0) {
+        if (copy_from_user(cur->user_pgtbl, pfds, fds_uptr,
+                           nfds * sizeof(struct linux_pollfd)) != 0) {
             return -EFAULT;
         }
     }
-    return ready;
+
+    int64_t ret = do_poll(pfds, nfds, has_timeout, wait_ticks);
+    if (ret >= 0 && nfds > 0) {
+        if (copy_to_user(cur->user_pgtbl, fds_uptr, pfds,
+                         nfds * sizeof(struct linux_pollfd)) != 0) {
+            return -EFAULT;
+        }
+    }
+    return ret;
+}
+
+static int64_t sys_pselect6(int nfds, uintptr_t rfds_uptr, uintptr_t wfds_uptr,
+                            uintptr_t efds_uptr, uintptr_t tmo_uptr,
+                            uintptr_t sigmask_uptr) {
+    UNUSED(sigmask_uptr);
+    struct task_struct *cur = task_current();
+    if (nfds < 0 || nfds > 1024) {
+        return -EINVAL;
+    }
+    int check_fds = (nfds > MAX_FDS) ? MAX_FDS : nfds;
+    size_t set_bytes = (size_t)((check_fds + 7) / 8);
+
+    uint64_t rmask = 0, wmask = 0, emask = 0;
+    if (set_bytes > 0) {
+        if (rfds_uptr && copy_from_user(cur->user_pgtbl, &rmask, rfds_uptr, set_bytes) != 0) {
+            return -EFAULT;
+        }
+        if (wfds_uptr && copy_from_user(cur->user_pgtbl, &wmask, wfds_uptr, set_bytes) != 0) {
+            return -EFAULT;
+        }
+        if (efds_uptr && copy_from_user(cur->user_pgtbl, &emask, efds_uptr, set_bytes) != 0) {
+            return -EFAULT;
+        }
+    }
+
+    bool has_timeout = false;
+    uint64_t wait_ticks = 0;
+    if (tmo_uptr != 0) {
+        struct linux_timespec ts;
+        if (copy_from_user(cur->user_pgtbl, &ts, tmo_uptr, sizeof(ts)) != 0) {
+            return -EFAULT;
+        }
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) {
+            return -EINVAL;
+        }
+        has_timeout = true;
+        wait_ticks = timespec_to_ticks_ceil(&ts);
+    }
+
+    struct linux_pollfd pfds[MAX_FDS];
+    size_t count = 0;
+    for (int fd = 0; fd < check_fds; fd++) {
+        uint64_t bit = 1ULL << fd;
+        short ev = 0;
+        if (rmask & bit) ev |= POLLIN;
+        if (wmask & bit) ev |= POLLOUT;
+        if (emask & bit) ev |= POLLPRI;
+        if (ev != 0) {
+            pfds[count].fd = fd;
+            pfds[count].events = ev;
+            pfds[count].revents = 0;
+            count++;
+        }
+    }
+
+    int64_t ret = do_poll(pfds, count, has_timeout, wait_ticks);
+    if (ret < 0) {
+        return ret;
+    }
+
+    uint64_t out_r = 0, out_w = 0, out_e = 0;
+    int64_t total_bits = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t bit = 1ULL << pfds[i].fd;
+        short rev = pfds[i].revents;
+        if ((pfds[i].events & POLLIN) && (rev & (POLLIN | POLLHUP | POLLERR))) {
+            out_r |= bit;
+            total_bits++;
+        }
+        if ((pfds[i].events & POLLOUT) && (rev & (POLLOUT | POLLERR))) {
+            out_w |= bit;
+            total_bits++;
+        }
+        if ((pfds[i].events & POLLPRI) && (rev & POLLPRI)) {
+            out_e |= bit;
+            total_bits++;
+        }
+    }
+
+    if (set_bytes > 0) {
+        if (rfds_uptr && copy_to_user(cur->user_pgtbl, rfds_uptr, &out_r, set_bytes) != 0) {
+            return -EFAULT;
+        }
+        if (wfds_uptr && copy_to_user(cur->user_pgtbl, wfds_uptr, &out_w, set_bytes) != 0) {
+            return -EFAULT;
+        }
+        if (efds_uptr && copy_to_user(cur->user_pgtbl, efds_uptr, &out_e, set_bytes) != 0) {
+            return -EFAULT;
+        }
+    }
+    return total_bits;
 }
 
 static int64_t sys_getdents64(int fd, uintptr_t dirp_uptr, size_t count) {
@@ -745,10 +859,20 @@ static int64_t sys_clock_gettime(uintptr_t tp_uptr) {
 }
 
 static int64_t sys_kill(int pid, int sig) {
+    struct task_struct *cur = task_current();
     if (sig <= 0 || sig >= 32) {
         return -EINVAL;
     }
-    return (task_kill(pid, sig) == 0) ? 0 : -ESRCH;
+    if (pid > 0) {
+        return (task_kill(pid, sig) == 0) ? 0 : -ESRCH;
+    }
+    if (pid == 0) {
+        return (task_kill_pgrp(cur->pgid, sig) == 0) ? 0 : -ESRCH;
+    }
+    if (pid < -1) {
+        return (task_kill_pgrp(-pid, sig) == 0) ? 0 : -ESRCH;
+    }
+    return -ESRCH;
 }
 
 static int64_t sys_rt_sigaction(int sig, uintptr_t act_uptr, uintptr_t oldact_uptr) {
@@ -757,17 +881,19 @@ static int64_t sys_rt_sigaction(int sig, uintptr_t act_uptr, uintptr_t oldact_up
         return -EINVAL;
     }
     if (oldact_uptr != 0) {
-        uint64_t old_handler = cur->sig_handlers[sig];
-        if (copy_to_user(cur->user_pgtbl, oldact_uptr, &old_handler, sizeof(old_handler)) != 0) {
+        struct kernel_sigaction old_sa;
+        memset(&old_sa, 0, sizeof(old_sa));
+        old_sa.handler = cur->sig_handlers[sig];
+        if (copy_to_user(cur->user_pgtbl, oldact_uptr, &old_sa, sizeof(old_sa)) != 0) {
             return -EFAULT;
         }
     }
     if (act_uptr != 0) {
-        uint64_t new_handler = SIG_DFL;
-        if (copy_from_user(cur->user_pgtbl, &new_handler, act_uptr, sizeof(new_handler)) != 0) {
+        struct kernel_sigaction new_sa;
+        if (copy_from_user(cur->user_pgtbl, &new_sa, act_uptr, sizeof(new_sa)) != 0) {
             return -EFAULT;
         }
-        cur->sig_handlers[sig] = new_handler;
+        cur->sig_handlers[sig] = new_sa.handler;
     }
     return 0;
 }
@@ -1137,8 +1263,13 @@ void syscall_dispatch(struct trap_frame *tf) {
         case SYS_writev:
             ret = sys_writev((int)tf->a0, (uintptr_t)tf->a1, (int)tf->a2);
             break;
+        case SYS_pselect6:
+            ret = sys_pselect6((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2,
+                               (uintptr_t)tf->a3, (uintptr_t)tf->a4, (uintptr_t)tf->a5);
+            break;
         case SYS_ppoll:
-            ret = sys_ppoll((uintptr_t)tf->a0, (size_t)tf->a1);
+            ret = sys_ppoll((uintptr_t)tf->a0, (size_t)tf->a1,
+                            (uintptr_t)tf->a2, (uintptr_t)tf->a3);
             break;
         case SYS_readlinkat:
             ret = sys_readlinkat((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2, (size_t)tf->a3);
@@ -1188,12 +1319,13 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = 0;
             break;
         case SYS_setpgid:
-            if (tf->a0 == 0 || (int)tf->a0 == cur->pid) {
-                cur->pgid = (tf->a1 == 0) ? cur->pid : (int)tf->a1;
-            }
-            ret = 0;
+            ret = (task_setpgid((int)tf->a0, (int)tf->a1) == 0) ? 0 : -ESRCH;
             break;
-        case SYS_getpgid:
+        case SYS_getpgid: {
+            int pg = task_getpgid((int)tf->a0);
+            ret = (pg >= 0) ? (int64_t)pg : -ESRCH;
+            break;
+        }
         case SYS_getsid:
             ret = (int64_t)cur->pgid;
             break;

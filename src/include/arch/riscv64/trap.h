@@ -46,8 +46,8 @@ struct trap_frame {
     uint64_t _pad;    /* 280: 16-byte stack alignment padding */
 };
 
-/* QEMU virt timebase is 10 MHz -> 100 ms per tick (10 Hz) */
-#define TIMER_FREQ_HZ   10ULL
+/* QEMU virt timebase is 10 MHz -> 10 ms per tick (100 Hz) */
+#define TIMER_FREQ_HZ   100ULL
 #define TIMEBASE_HZ     10000000ULL
 #define TIMER_INTERVAL  (TIMEBASE_HZ / TIMER_FREQ_HZ)
 

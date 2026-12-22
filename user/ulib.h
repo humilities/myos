@@ -12,12 +12,49 @@ typedef int64_t ssize_t;
 #define STDERR_FD 2
 
 #define AT_FDCWD (-100)
-#define O_RDONLY 0x0U
-#define O_WRONLY 0x1U
-#define O_RDWR   0x2U
-#define O_CREAT  0x40U
-#define O_TRUNC  0x200U
-#define O_APPEND 0x400U
+#define O_RDONLY   0x0U
+#define O_WRONLY   0x1U
+#define O_RDWR     0x2U
+#define O_CREAT    0x40U
+#define O_TRUNC    0x200U
+#define O_APPEND   0x400U
+#define O_NONBLOCK 0x800U
+
+#define F_GETFL 3
+#define F_SETFL 4
+
+#define EINTR  4
+#define EAGAIN 11
+#define ENOTTY 25
+
+#define POLLIN   0x0001
+#define POLLPRI  0x0002
+#define POLLOUT  0x0004
+#define POLLERR  0x0008
+#define POLLHUP  0x0010
+#define POLLNVAL 0x0020
+
+#define TTY_NCCS    19
+#define TTY_ICRNL   0x0100U
+#define TTY_OPOST   0x0001U
+#define TTY_ONLCR   0x0004U
+#define TTY_ISIG    0x0001U
+#define TTY_ICANON  0x0002U
+#define TTY_ECHO    0x0008U
+#define TTY_VTIME   5
+#define TTY_VMIN    6
+
+#define TCGETS     0x5401UL
+#define TCSETS     0x5402UL
+#define TCSETSW    0x5403UL
+#define TCSETSF    0x5404UL
+#define TIOCGPGRP  0x540FUL
+#define TIOCSPGRP  0x5410UL
+#define TIOCGWINSZ 0x5413UL
+#define TIOCSWINSZ 0x5414UL
+#define FIONREAD   0x541BUL
+
+#define CLOCK_MONOTONIC 1
 
 #define SIGINT  2
 #define SIGKILL 9
@@ -46,17 +83,81 @@ struct linux_dirent64 {
     char     d_name[];
 };
 
+struct linux_termios {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t  c_line;
+    uint8_t  c_cc[TTY_NCCS];
+};
+
+struct linux_winsize {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+};
+
+struct linux_pollfd {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
+};
+
+struct linux_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+
+struct linux_utsname {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+    char domainname[65];
+};
+
+struct linux_sysinfo {
+    int64_t  uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    uint8_t  _f[4];
+};
+
 /* Linux RISC-V 64 syscall wrappers */
 char *sys_getcwd(char *buf, size_t size);
 int sys_chdir(const char *path);
 int sys_dup(int oldfd);
 int sys_dup3(int oldfd, int newfd, uint32_t flags);
+int sys_fcntl(int fd, int cmd, uint64_t arg);
+int sys_ioctl(int fd, uint64_t req, void *argp);
 int sys_openat(int dirfd, const char *path, uint32_t flags);
 int sys_close(int fd);
 int sys_pipe2(int pipefd[2], uint32_t flags);
 ssize_t sys_read(int fd, void *buf, size_t count);
 ssize_t sys_write(int fd, const void *buf, size_t count);
+int sys_ppoll(struct linux_pollfd *fds, size_t nfds,
+              const struct linux_timespec *tmo, const void *sigmask);
+int sys_pselect6(int nfds, uint64_t *rfds, uint64_t *wfds, uint64_t *efds,
+                 const struct linux_timespec *tmo, const void *sigmask);
 ssize_t sys_getdents64(int fd, void *dirp, size_t count);
+int sys_nanosleep(const struct linux_timespec *req, struct linux_timespec *rem);
+int sys_clock_gettime(int clk_id, struct linux_timespec *tp);
+int sys_uname(struct linux_utsname *buf);
+int sys_sysinfo(struct linux_sysinfo *info);
 void sys_exit(int code) __attribute__((noreturn));
 int sys_kill(int pid, int sig);
 int sys_sigaction(int sig, uint64_t handler);

@@ -42,7 +42,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ## 4. 分阶段开发路线图（Milestones）
 
-### 已完成阶段（Phase 0–6）
+### 已完成阶段（Phase 0–7）
 
 #### Phase 0：点火起飞 —— S-Mode 与串口输出
 - [x] 编写 `Makefile` 与链接脚本 `linker.ld`（内核入口地址 `0x80200000`，符合 OpenSBI 约定）。
@@ -84,17 +84,15 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 - [x] **35+ Linux RISC-V64 系统调用与 `tmpfs` 完善**：补全 `fcntl`/`ioctl`/`mkdirat`/`unlinkat`/`renameat(2)`/`ftruncate`/`faccessat(2)`/`fchdir`/`lseek`/`readv`/`writev`/`ppoll`/`readlinkat`/`newfstatat`/`fstat`/`set_tid_address`/`set_robust_list`/`nanosleep`/`clock_gettime`/`rt_sigprocmask`/UID-GID/PGID-SID/`uname`/`umask`/`sysinfo`/`mprotect`/`prlimit64`/`getrandom`/`sync`、`MAP_FIXED`/文件映射 `mmap` 与 `WNOHANG` `wait4`。
 - [x] **原生 BusyBox 生态**：自动获取并集成 **Alpine Linux BusyBox 1.38.0 (musl static-PIE)**，在 `/bin/` 注册 38 个常用 applet 别名，验证 `ash`/`awk`/`sed`/`sha256sum`/`free` 等原生运行且无 `unsupported syscall` 日志。
 
+#### Phase 7：现代 Linux TTY 子系统与极致终端体验
+- [x] 实现 **Line Discipline（行规程）** 与完整 Linux RISC-V64 **`termios`** 状态机（Canonical / Raw、`ECHO`/`ECHOE`/`ECHOK`/`ECHOCTL`/`ICRNL`/`ISIG`/`OPOST`/`ONLCR`、`TCGETS`/`TCSETS(W/F)`/`TCGETS2`/`TCSETS2`/`TCFLSH`/`FIONREAD`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCSCTTY`/`TIOCGSID`），注册 `/dev/console`、`/dev/tty`、`/dev/ttyS0`。
+- [x] 升级系统时钟至 **100 Hz**，实现无丢失唤醒的阻塞式 **`ppoll` / `pselect6`**、超时唤醒队列、`O_NONBLOCK` (`-EAGAIN`)、`EINTR`、完整进程组 `setpgid`/`getpgid`/`kill(-pgid)` 与 32 字节 `rt_sigaction`。
+- [x] 完整支持控制字符与转义序列：`Ctrl-C`（0.05s 杀前台进程且 `ash` 存活）、`Ctrl-D` (EOF)、退格/删词/删行与 ANSI 方向键，解锁原生 BusyBox **`vi`**、**`ash` 命令历史与 Tab 补全**、**`less`** 与 **`stty`**。
+- [x] 打造终端彩色 **Dashboard TUI**（`/bin/sysmon`，支持 `--once` 快照与 Raw 模式备用屏 500ms `ppoll` 实时刷新、排序与方向键选择）及自动化测试 `/bin/ttytest`。
+
 ---
 
-### 规划阶段（Phase 7–10：终端优先 SOTA 路线图）
-
-#### Phase 7：现代 Linux TTY 子系统与极致终端体验
-**目标**：构建真正的内核 TTY 与行规程，彻底释放 BusyBox 全屏/交互工具能力，打造惊艳的纯终端体验。
-- [ ] 实现 **Line Discipline（行规程）** 与完整 **`termios`** 状态机（Canonical / Raw 模式、`ECHO`、`ICRNL`、`ISIG`、窗口大小 `TIOCGWINSZ`）。
-- [ ] 实现真正 **阻塞式 `ppoll` / `select`** 与唤醒队列，消除输入忙等。
-- [ ] 完整支持终端控制字符与转义序列：`Ctrl-C`、`Ctrl-D` (EOF)、`Ctrl-Z` 占位、ANSI 方向键/退格/编辑序列。
-- [ ] 解锁原生 BusyBox **`vi`**、**`ash` 命令历史与 Tab 补全**、**`less`** 等交互工具。
-- [ ] 打造终端彩色 **Dashboard TUI**（ANSI/VT100 迷你 `htop` / `fastfetch` 风格系统信息与实时状态面板）。
+### 规划阶段（Phase 8–10：终端优先 SOTA 路线图）
 
 #### Phase 8：多核 SMP（`-smp 4` + OpenSBI HSM + Per-CPU）
 **目标**：从单核迈向真正的多核对称多处理内核。
@@ -131,7 +129,7 @@ myos/
 ├── src/
 │   ├── boot/                   # entry.S 启动汇编
 │   ├── arch/riscv64/           # sbi.c、trap_entry.S/trap.c、switch.S、fpu.S（规划：SMP HSM/IPI）
-│   ├── drivers/                # uart.c、plic.c、virtio_blk.c（规划：tty.c、virtio_net.c）
+│   ├── drivers/                # uart.c、tty.c、plic.c、virtio_blk.c（规划：virtio_net.c）
 │   ├── mm/                     # dtb.c、pmm.c（含引用计数）、vmm.c（Sv39/CoW）、kmalloc.c
 │   ├── proc/                   # sched.c、elf.c（ELF64/static-PIE/auxv）、syscall.c
 │   ├── fs/                     # vfs.c、initramfs.c/initramfs_blob.S、pipe.c、ext2.c（规划：LRU cache）
@@ -139,7 +137,7 @@ myos/
 │   ├── lib/                    # kprintf.c、string.c、spinlock.c
 │   ├── include/                # 各子系统头文件与 CSR/SBI/ABI 定义
 │   └── kernel/                 # kmain.c 与系统初始化
-└── user/                       # crt0.S、ulib、user.ld、sh 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
+└── user/                       # crt0.S、ulib、user.ld、sh、sysmon（TUI）、ttytest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
 ```
 
 ---

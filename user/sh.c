@@ -16,25 +16,24 @@ static int read_line(char *buf, size_t max_len) {
     for (;;) {
         char ch = 0;
         ssize_t n = sys_read(STDIN_FD, &ch, 1);
-        if (n <= 0) {
+        if (n < 0) {
+            if (n == -EINTR) {
+                len = 0;
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
             if (len == 0) {
                 return -1;
             }
             break;
         }
         if (ch == '\r' || ch == '\n') {
-            uputs("\n");
             break;
-        } else if (ch == 0x7f || ch == '\b') {
-            if (len > 0) {
-                len--;
-                uputs("\b \b");
-            }
-        } else if (ch >= 0x20 && ch < 0x7f) {
-            if (len + 1 < max_len) {
-                buf[len++] = ch;
-                sys_write(STDOUT_FD, &ch, 1);
-            }
+        }
+        if (len + 1 < max_len) {
+            buf[len++] = ch;
         }
     }
     buf[len] = '\0';

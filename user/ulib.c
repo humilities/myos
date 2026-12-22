@@ -2,26 +2,34 @@
 
 #define SYS_getcwd       17
 #define SYS_dup          23
-#define SYS_dup3         24
-#define SYS_chdir        49
-#define SYS_openat       56
-#define SYS_close        57
-#define SYS_pipe2        59
-#define SYS_getdents64   61
-#define SYS_read         63
-#define SYS_write        64
-#define SYS_exit         93
-#define SYS_sched_yield  124
-#define SYS_kill         129
-#define SYS_rt_sigaction 134
-#define SYS_getpid       172
-#define SYS_getppid      173
-#define SYS_brk          214
-#define SYS_munmap       215
-#define SYS_clone        220
-#define SYS_execve       221
-#define SYS_mmap         222
-#define SYS_wait4        260
+#define SYS_dup3          24
+#define SYS_fcntl         25
+#define SYS_ioctl         29
+#define SYS_chdir         49
+#define SYS_openat        56
+#define SYS_close         57
+#define SYS_pipe2         59
+#define SYS_getdents64    61
+#define SYS_read          63
+#define SYS_write         64
+#define SYS_pselect6      72
+#define SYS_ppoll         73
+#define SYS_exit          93
+#define SYS_nanosleep     101
+#define SYS_clock_gettime 113
+#define SYS_sched_yield   124
+#define SYS_kill          129
+#define SYS_rt_sigaction  134
+#define SYS_uname         160
+#define SYS_getpid        172
+#define SYS_getppid       173
+#define SYS_sysinfo       179
+#define SYS_brk           214
+#define SYS_munmap        215
+#define SYS_clone         220
+#define SYS_execve        221
+#define SYS_mmap          222
+#define SYS_wait4         260
 
 static inline int64_t syscall6(int64_t nr, int64_t arg0, int64_t arg1, int64_t arg2,
                                int64_t arg3, int64_t arg4, int64_t arg5) {
@@ -57,6 +65,14 @@ int sys_dup3(int oldfd, int newfd, uint32_t flags) {
     return (int)syscall6(SYS_dup3, oldfd, newfd, flags, 0, 0, 0);
 }
 
+int sys_fcntl(int fd, int cmd, uint64_t arg) {
+    return (int)syscall6(SYS_fcntl, fd, cmd, (int64_t)arg, 0, 0, 0);
+}
+
+int sys_ioctl(int fd, uint64_t req, void *argp) {
+    return (int)syscall6(SYS_ioctl, fd, (int64_t)req, (int64_t)(uintptr_t)argp, 0, 0, 0);
+}
+
 int sys_pipe2(int pipefd[2], uint32_t flags) {
     return (int)syscall6(SYS_pipe2, (int64_t)(uintptr_t)pipefd, flags, 0, 0, 0, 0);
 }
@@ -66,7 +82,13 @@ int sys_kill(int pid, int sig) {
 }
 
 int sys_sigaction(int sig, uint64_t handler) {
-    return (int)syscall6(SYS_rt_sigaction, sig, (int64_t)(uintptr_t)&handler, 0, 8, 0, 0);
+    struct {
+        uint64_t h;
+        uint64_t f;
+        uint64_t r;
+        uint64_t m;
+    } sa = { handler, 0, 0, 0 };
+    return (int)syscall6(SYS_rt_sigaction, sig, (int64_t)(uintptr_t)&sa, 0, 8, 0, 0);
 }
 
 int sys_openat(int dirfd, const char *path, uint32_t flags) {
@@ -83,6 +105,36 @@ ssize_t sys_read(int fd, void *buf, size_t count) {
 
 ssize_t sys_write(int fd, const void *buf, size_t count) {
     return (ssize_t)syscall6(SYS_write, fd, (int64_t)(uintptr_t)buf, (int64_t)count, 0, 0, 0);
+}
+
+int sys_ppoll(struct linux_pollfd *fds, size_t nfds,
+              const struct linux_timespec *tmo, const void *sigmask) {
+    return (int)syscall6(SYS_ppoll, (int64_t)(uintptr_t)fds, (int64_t)nfds,
+                         (int64_t)(uintptr_t)tmo, (int64_t)(uintptr_t)sigmask, 8, 0);
+}
+
+int sys_pselect6(int nfds, uint64_t *rfds, uint64_t *wfds, uint64_t *efds,
+                 const struct linux_timespec *tmo, const void *sigmask) {
+    return (int)syscall6(SYS_pselect6, nfds, (int64_t)(uintptr_t)rfds,
+                         (int64_t)(uintptr_t)wfds, (int64_t)(uintptr_t)efds,
+                         (int64_t)(uintptr_t)tmo, (int64_t)(uintptr_t)sigmask);
+}
+
+int sys_nanosleep(const struct linux_timespec *req, struct linux_timespec *rem) {
+    return (int)syscall6(SYS_nanosleep, (int64_t)(uintptr_t)req,
+                         (int64_t)(uintptr_t)rem, 0, 0, 0, 0);
+}
+
+int sys_clock_gettime(int clk_id, struct linux_timespec *tp) {
+    return (int)syscall6(SYS_clock_gettime, clk_id, (int64_t)(uintptr_t)tp, 0, 0, 0, 0);
+}
+
+int sys_uname(struct linux_utsname *buf) {
+    return (int)syscall6(SYS_uname, (int64_t)(uintptr_t)buf, 0, 0, 0, 0, 0);
+}
+
+int sys_sysinfo(struct linux_sysinfo *info) {
+    return (int)syscall6(SYS_sysinfo, (int64_t)(uintptr_t)info, 0, 0, 0, 0, 0);
 }
 
 ssize_t sys_getdents64(int fd, void *dirp, size_t count) {

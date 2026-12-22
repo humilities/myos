@@ -1,4 +1,5 @@
 #include "drivers/uart.h"
+#include "drivers/tty.h"
 #include "lib/spinlock.h"
 #include "proc/task.h"
 
@@ -22,7 +23,7 @@
 #define UART_LSR_DR        (1U << 0)
 #define UART_LSR_THRE      (1U << 5)
 
-#define UART_RX_BUF_SIZE 512U
+#define UART_RX_BUF_SIZE 2048U
 
 static volatile uint8_t g_rx_buf[UART_RX_BUF_SIZE];
 static volatile uint32_t g_rx_head = 0;
@@ -85,15 +86,27 @@ int uart_getc_nonblock(void) {
 }
 
 void uart_handle_irq(void) {
+    if (tty_is_attached()) {
+        uint8_t tmp[64];
+        size_t n = 0;
+        int ch;
+        while ((ch = uart_getc_nonblock()) >= 0) {
+            tmp[n++] = (uint8_t)ch;
+            if (n == sizeof(tmp)) {
+                tty_rx_bytes(tmp, n);
+                n = 0;
+            }
+        }
+        if (n > 0) {
+            tty_rx_bytes(tmp, n);
+        }
+        return;
+    }
+
     bool got_any = false;
-    bool got_sigint = false;
     spin_lock(&g_uart_rx_lock);
     int ch;
     while ((ch = uart_getc_nonblock()) >= 0) {
-        if (ch == 0x03 && sched_is_running() && sched_get_fg_pid() > 0) {
-            got_sigint = true;
-            continue;
-        }
         uint32_t next = (g_rx_head + 1U) % UART_RX_BUF_SIZE;
         if (next != g_rx_tail) {
             g_rx_buf[g_rx_head] = (uint8_t)ch;
@@ -103,10 +116,6 @@ void uart_handle_irq(void) {
     }
     spin_unlock(&g_uart_rx_lock);
 
-    if (got_sigint) {
-        uart_puts("^C\n");
-        task_kill(sched_get_fg_pid(), SIGINT);
-    }
     if (got_any && sched_is_running()) {
         task_wakeup(&g_uart_rx_chan);
     }

@@ -5,6 +5,7 @@
 #include "string.h"
 
 #define PIPE_BUF_SIZE 1024U
+#define PIPE_EINTR    (-4)
 #define PIPE_EPIPE    (-32)
 
 struct pipe {
@@ -30,6 +31,10 @@ static ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t coun
 
     spin_lock(&p->lock);
     while (p->count == 0 && p->writers > 0) {
+        if (task_has_pending_signal(task_current())) {
+            spin_unlock(&p->lock);
+            return PIPE_EINTR;
+        }
         task_sleep(&p->read_chan, &p->lock);
     }
     if (p->count == 0) {
@@ -48,6 +53,7 @@ static ssize_t pipe_read(struct vnode *vn, size_t offset, void *buf, size_t coun
     spin_unlock(&p->lock);
 
     task_wakeup(&p->write_chan);
+    poll_notify();
     return (ssize_t)n;
 }
 
@@ -68,6 +74,10 @@ static ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size
             return (n > 0) ? (ssize_t)n : PIPE_EPIPE;
         }
         while (p->count == PIPE_BUF_SIZE && p->readers > 0) {
+            if (task_has_pending_signal(task_current())) {
+                spin_unlock(&p->lock);
+                return (n > 0) ? (ssize_t)n : PIPE_EINTR;
+            }
             task_sleep(&p->write_chan, &p->lock);
         }
         if (p->readers == 0) {
@@ -82,6 +92,7 @@ static ssize_t pipe_write(struct vnode *vn, size_t offset, const void *buf, size
         }
         spin_unlock(&p->lock);
         task_wakeup(&p->read_chan);
+        poll_notify();
         if (n < count) {
             spin_lock(&p->lock);
         } else {
@@ -103,6 +114,7 @@ static void pipe_close_read(struct file *f) {
     spin_unlock(&p->lock);
 
     task_wakeup(&p->write_chan);
+    poll_notify();
     if (free_pipe) {
         kfree(p);
     }
@@ -119,20 +131,53 @@ static void pipe_close_write(struct file *f) {
     spin_unlock(&p->lock);
 
     task_wakeup(&p->read_chan);
+    poll_notify();
     if (free_pipe) {
         kfree(p);
     }
 }
 
+static short pipe_poll_read(struct vnode *vn, short events) {
+    struct pipe *p = (struct pipe *)vn->priv;
+    short revents = 0;
+    spin_lock(&p->lock);
+    if (p->count > 0 && (events & POLLIN)) {
+        revents |= POLLIN;
+    }
+    if (p->writers == 0) {
+        revents |= POLLHUP;
+        if (events & POLLIN) {
+            revents |= POLLIN;
+        }
+    }
+    spin_unlock(&p->lock);
+    return revents;
+}
+
+static short pipe_poll_write(struct vnode *vn, short events) {
+    struct pipe *p = (struct pipe *)vn->priv;
+    short revents = 0;
+    spin_lock(&p->lock);
+    if (p->readers == 0) {
+        revents |= POLLERR;
+    } else if (p->count < PIPE_BUF_SIZE && (events & POLLOUT)) {
+        revents |= POLLOUT;
+    }
+    spin_unlock(&p->lock);
+    return revents;
+}
+
 static const struct vnode_ops g_pipe_r_ops = {
     .read = pipe_read,
     .write = NULL,
+    .poll = pipe_poll_read,
     .close = pipe_close_read,
 };
 
 static const struct vnode_ops g_pipe_w_ops = {
     .read = NULL,
     .write = pipe_write,
+    .poll = pipe_poll_write,
     .close = pipe_close_write,
 };
 

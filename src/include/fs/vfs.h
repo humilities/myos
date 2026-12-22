@@ -10,10 +10,19 @@
 #define O_RDONLY 0x0U
 #define O_WRONLY 0x1U
 #define O_RDWR   0x2U
-#define O_CREAT  0x40U
-#define O_TRUNC  0x200U
-#define O_APPEND 0x400U
-#define AT_FDCWD (-100)
+#define O_CREAT    0x40U
+#define O_TRUNC    0x200U
+#define O_APPEND   0x400U
+#define O_NONBLOCK 0x800U
+#define AT_FDCWD   (-100)
+
+/* Linux poll events (include/uapi/asm-generic/poll.h) */
+#define POLLIN   0x0001
+#define POLLPRI  0x0002
+#define POLLOUT  0x0004
+#define POLLERR  0x0008
+#define POLLHUP  0x0010
+#define POLLNVAL 0x0020
 
 /* Linux dirent64 d_type values */
 #define DT_UNKNOWN 0U
@@ -36,6 +45,7 @@ struct vnode_ops {
     ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t count);
     int (*truncate)(struct vnode *vn);
     struct vnode *(*create)(struct vnode *dir, const char *name);
+    short (*poll)(struct vnode *vn, short events);
     void (*close)(struct file *f);
 };
 
@@ -79,10 +89,12 @@ struct file *vfs_open_at(const char *cwd, const char *path, uint32_t flags);
 int vfs_mkdir_at(const char *cwd, const char *path);
 int vfs_unlink_at(const char *cwd, const char *path, bool is_dir);
 int vfs_rename_at(const char *cwd, const char *oldp, const char *newp);
+int vfs_ftruncate(struct vnode *vn, size_t length);
 void vfs_close(struct file *f);
 struct file *vfs_file_dup(struct file *f);
 ssize_t vfs_read(struct file *f, void *buf, size_t count);
 ssize_t vfs_write(struct file *f, const void *buf, size_t count);
+short vfs_poll(struct file *f, short events);
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t count);
 
 void initramfs_init(void);

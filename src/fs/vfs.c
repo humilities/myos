@@ -1,9 +1,10 @@
 #include "fs/vfs.h"
 #include "arch/riscv64/trap.h"
-#include "drivers/uart.h"
+#include "drivers/tty.h"
 #include "lib/spinlock.h"
 #include "mm/kmalloc.h"
 #include "mm/pmm.h"
+#include "proc/task.h"
 #include "string.h"
 
 static struct spinlock g_vfs_lock = SPINLOCK_INIT("vfs");
@@ -61,36 +62,6 @@ static ssize_t slice_read(const char *src, size_t src_len, size_t offset, void *
 
 /* ---------- /dev character devices ---------- */
 
-static ssize_t console_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
-    UNUSED(vn);
-    UNUSED(offset);
-    if (count == 0) {
-        return 0;
-    }
-    int ch = uart_getc_blocking();
-    if (ch < 0) {
-        return 0;
-    }
-    if (ch == '\r') {
-        ch = '\n';
-    }
-    *(char *)buf = (char)ch;
-    return 1;
-}
-
-static ssize_t console_write(struct vnode *vn, size_t offset, const void *buf, size_t count) {
-    UNUSED(vn);
-    UNUSED(offset);
-    const char *p = (const char *)buf;
-    for (size_t i = 0; i < count; i++) {
-        if (p[i] == '\n') {
-            uart_putc('\r');
-        }
-        uart_putc(p[i]);
-    }
-    return (ssize_t)count;
-}
-
 static ssize_t null_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
     UNUSED(vn);
     UNUSED(offset);
@@ -113,30 +84,45 @@ static ssize_t zero_read(struct vnode *vn, size_t offset, void *buf, size_t coun
     return (ssize_t)count;
 }
 
-static const struct vnode_ops g_console_ops = { .read = console_read, .write = console_write };
-static const struct vnode_ops g_null_ops    = { .read = null_read,    .write = null_write };
-static const struct vnode_ops g_zero_ops    = { .read = zero_read,    .write = null_write };
+static const struct vnode_ops g_null_ops = { .read = null_read, .write = null_write };
+static const struct vnode_ops g_zero_ops = { .read = zero_read, .write = null_write };
 
 /* ---------- /proc virtual files ---------- */
 
 static ssize_t proc_version_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
     UNUSED(vn);
-    static const char version_str[] = "MyOS 0.5.0 (riscv64) Linux-like POSIX kernel\n";
+    static const char version_str[] = "MyOS 0.7.0 (riscv64) SOTA Terminal-First POSIX kernel\n";
     return slice_read(version_str, sizeof(version_str) - 1, offset, buf, count);
 }
 
 static ssize_t proc_uptime_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
     UNUSED(vn);
     uint64_t ticks = timer_get_ticks();
+    uint64_t frac = ((ticks % TIMER_FREQ_HZ) * 100ULL) / TIMER_FREQ_HZ;
     char tmp[64];
     struct strbuf sb = { .buf = tmp, .cap = sizeof(tmp), .len = 0 };
     sb_append_u64(&sb, ticks / TIMER_FREQ_HZ);
     sb_append_char(&sb, '.');
-    sb_append_u64(&sb, (ticks % TIMER_FREQ_HZ) * (100ULL / TIMER_FREQ_HZ));
+    if (frac < 10ULL) {
+        sb_append_char(&sb, '0');
+    }
+    sb_append_u64(&sb, frac);
     sb_append_str(&sb, " (ticks=");
     sb_append_u64(&sb, ticks);
     sb_append_str(&sb, ")\n");
     return slice_read(tmp, sb.len, offset, buf, count);
+}
+
+static ssize_t proc_tasks_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char *tmp = (char *)kmalloc(2048);
+    if (!tmp) {
+        return -1;
+    }
+    size_t len = sched_format_tasks(tmp, 2048);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
 }
 
 static ssize_t proc_meminfo_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
@@ -163,6 +149,7 @@ static ssize_t proc_meminfo_read(struct vnode *vn, size_t offset, void *buf, siz
 static const struct vnode_ops g_proc_version_ops = { .read = proc_version_read };
 static const struct vnode_ops g_proc_uptime_ops  = { .read = proc_uptime_read };
 static const struct vnode_ops g_proc_meminfo_ops = { .read = proc_meminfo_read };
+static const struct vnode_ops g_proc_tasks_ops   = { .read = proc_tasks_read };
 
 /* ---------- Writable /tmp (tmpfs) ---------- */
 
@@ -412,13 +399,17 @@ void vfs_init(void) {
         tmp_dir->ops = &g_tmpfs_dir_ops;
     }
 
-    vfs_add_file("/dev/console", VNODE_CHARDEV, &g_console_ops, NULL, 0);
-    vfs_add_file("/dev/null",    VNODE_CHARDEV, &g_null_ops,    NULL, 0);
-    vfs_add_file("/dev/zero",    VNODE_CHARDEV, &g_zero_ops,    NULL, 0);
+    tty_init();
+    vfs_add_file("/dev/console", VNODE_CHARDEV, tty_vfs_ops(), NULL, 0);
+    vfs_add_file("/dev/tty",     VNODE_CHARDEV, tty_vfs_ops(), NULL, 0);
+    vfs_add_file("/dev/ttyS0",   VNODE_CHARDEV, tty_vfs_ops(), NULL, 0);
+    vfs_add_file("/dev/null",    VNODE_CHARDEV, &g_null_ops,   NULL, 0);
+    vfs_add_file("/dev/zero",    VNODE_CHARDEV, &g_zero_ops,   NULL, 0);
 
     vfs_add_file("/proc/version", VNODE_FILE, &g_proc_version_ops, NULL, 0);
     vfs_add_file("/proc/uptime",  VNODE_FILE, &g_proc_uptime_ops,  NULL, 0);
     vfs_add_file("/proc/meminfo", VNODE_FILE, &g_proc_meminfo_ops, NULL, 0);
+    vfs_add_file("/proc/tasks",   VNODE_FILE, &g_proc_tasks_ops,   NULL, 0);
 }
 
 int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size) {
@@ -801,6 +792,49 @@ ssize_t vfs_write(struct file *f, const void *buf, size_t count) {
         f->offset += (size_t)n;
     }
     return n;
+}
+
+int vfs_ftruncate(struct vnode *vn, size_t length) {
+    if (!vn || vn->type != VNODE_FILE) {
+        return -1;
+    }
+    if (vn->ops == &g_tmpfs_file_ops) {
+        struct tmpfs_data *td = (struct tmpfs_data *)vn->priv;
+        if (!td) {
+            return -1;
+        }
+        if (length > td->cap) {
+            size_t new_cap = (td->cap == 0) ? 256UL : td->cap;
+            while (new_cap < length) {
+                new_cap *= 2UL;
+            }
+            uint8_t *new_buf = (uint8_t *)krealloc(td->data, new_cap);
+            if (!new_buf) {
+                return -1;
+            }
+            td->data = new_buf;
+            td->cap = new_cap;
+        }
+        if (length > vn->size) {
+            memset(td->data + vn->size, 0, length - vn->size);
+        }
+        vn->size = length;
+        return 0;
+    }
+    if (length == 0 && vn->ops && vn->ops->truncate) {
+        return vn->ops->truncate(vn);
+    }
+    return -1;
+}
+
+short vfs_poll(struct file *f, short events) {
+    if (!f || !f->vnode) {
+        return POLLNVAL;
+    }
+    if (f->vnode->ops && f->vnode->ops->poll) {
+        return f->vnode->ops->poll(f->vnode, events);
+    }
+    return (short)(events & (POLLIN | POLLOUT));
 }
 
 static uint8_t vnode_dtype(enum vnode_type type) {

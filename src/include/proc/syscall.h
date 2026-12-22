@@ -25,6 +25,7 @@
 #define SYS_write           64
 #define SYS_readv           65
 #define SYS_writev          66
+#define SYS_pselect6        72
 #define SYS_ppoll           73
 #define SYS_readlinkat      78
 #define SYS_newfstatat      79
@@ -72,6 +73,7 @@
 /* Standard POSIX errno values (returned negated) */
 #define ENOENT    2
 #define ESRCH     3
+#define EINTR     4
 #define ENOEXEC   8
 #define EBADF     9
 #define ECHILD    10

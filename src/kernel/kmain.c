@@ -2,6 +2,7 @@
 #include "arch/riscv64/sbi.h"
 #include "arch/riscv64/trap.h"
 #include "drivers/plic.h"
+#include "drivers/tty.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
 #include "fs/ext2.h"
@@ -39,7 +40,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-6: SOTA RISC-V64 POSIX + BusyBox 1.38  \n");
+    kprintf("   Phase 0-7: SOTA TTY + BusyBox 1.38 + TUI       \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -220,7 +221,7 @@ static void sleeper_worker(void *arg) {
 
 static void demo_bg_thread(void *arg) {
     UNUSED(arg);
-    task_sleep_ticks(10);
+    task_sleep_ticks(TIMER_FREQ_HZ);
     task_exit(0);
 }
 
@@ -236,7 +237,7 @@ static void sched_self_test(void) {
     struct rr_test_ctx rr;
     memset(&rr, 0, sizeof(rr));
     spin_init(&rr.lock, "rr_test");
-    rr.stop_tick = timer_get_ticks() + 4ULL;
+    rr.stop_tick = timer_get_ticks() + 20ULL;
 
     int pid_a = kthread_create("worker_a", rr_worker_a, &rr);
     int pid_b = kthread_create("worker_b", rr_worker_b, &rr);
@@ -265,7 +266,7 @@ static void sched_self_test(void) {
     if (pid_s < 0) {
         panic("schedtest: failed to create sleeper thread");
     }
-    task_sleep_ticks(1);
+    task_sleep_ticks(2);
 
     spin_lock(&sl.lock);
     sl.ready = 1;
@@ -362,6 +363,26 @@ static void busybox_self_test(void) {
     kprintf("[test] busybox self-test passed!\n");
 }
 
+static void tty_self_test(void) {
+    kprintf("[test] running tty self-test (/bin/ttytest)...\n");
+
+    char *argv[] = { "/bin/ttytest", NULL };
+    int pid = user_spawn("/bin/ttytest", 1, argv);
+    if (pid < 0) {
+        panic("ttytest: failed to spawn /bin/ttytest");
+    }
+
+    tty_attach(pid);
+    int code = -1;
+    int wpid = task_wait(pid, &code);
+    tty_detach();
+    if (wpid != pid || code != 0) {
+        panic("ttytest: /bin/ttytest failed (wpid=%d code=%d)", wpid, code);
+    }
+
+    kprintf("[test] tty self-test passed!\n");
+}
+
 static int split_args(char *line, char *argv[], int max_args) {
     int argc = 0;
     char *p = line;
@@ -389,8 +410,10 @@ static void run_user_cmd(const char *path, int argc, char *const argv[]) {
         kprintf("Failed to exec '%s'\n", path);
         return;
     }
+    tty_attach(pid);
     int code = 0;
     task_wait(pid, &code);
+    tty_detach();
     if (code != 0) {
         kprintf("[%s exited with status %d]\n", path, code);
     }
@@ -407,6 +430,7 @@ static void print_help(void) {
     kprintf("  sh                  - Launch interactive U-Mode Unix shell (/bin/sh)\n");
     kprintf("  ash                 - Launch native Alpine BusyBox 1.38.0 ash shell\n");
     kprintf("  busybox [args]      - Run native BusyBox 1.38.0 applet\n");
+    kprintf("  sysmon [--once]     - Launch ANSI color system dashboard TUI\n");
     kprintf("  diskinfo            - Show Ext2 /disk status\n");
     kprintf("  ls [path]           - Run /bin/ls in U-Mode\n");
     kprintf("  cat <path>          - Run /bin/cat in U-Mode\n");
@@ -416,6 +440,7 @@ static void print_help(void) {
     kprintf("  usertest            - Run /bin/forktest (CoW fork/exec/brk/mmap/procfs)\n");
     kprintf("  phase5test          - Run /bin/phase5test (pipe/sig/tmpfs/ext2)\n");
     kprintf("  bbtest              - Run native BusyBox 1.38.0 ash/awk/sha256sum test\n");
+    kprintf("  ttytest             - Run /bin/ttytest (termios/ppoll/pselect6/O_NONBLOCK)\n");
     kprintf("  ebreak              - Trigger a recoverable ebreak exception\n");
     kprintf("  fault               - Trigger an Sv39 load page fault\n");
     kprintf("  panic               - Trigger a test kernel panic\n");
@@ -436,8 +461,10 @@ static void run_command(const char *cmd) {
         print_help();
     } else if (strcmp(argv[0], "ticks") == 0) {
         uint64_t ticks = timer_get_ticks();
-        kprintf("ticks = %lu (uptime = %lu.%lu s, freq = %lu Hz)\n",
-                ticks, ticks / TIMER_FREQ_HZ, ticks % TIMER_FREQ_HZ, TIMER_FREQ_HZ);
+        kprintf("ticks = %lu (uptime = %lu.%02lu s, freq = %lu Hz)\n",
+                ticks, ticks / TIMER_FREQ_HZ,
+                ((ticks % TIMER_FREQ_HZ) * 100ULL) / TIMER_FREQ_HZ,
+                TIMER_FREQ_HZ);
     } else if (strcmp(argv[0], "regs") == 0) {
         kprintf("sstatus = 0x%016lx\n", csr_read(sstatus));
         kprintf("sie     = 0x%016lx\n", csr_read(sie));
@@ -457,29 +484,24 @@ static void run_command(const char *cmd) {
         }
     } else if (strcmp(argv[0], "sh") == 0) {
         char *uargv[] = { "/bin/sh", NULL };
-        int pid = user_spawn("/bin/sh", 1, uargv);
-        if (pid < 0) {
-            kprintf("Failed to launch /bin/sh\n");
-        } else {
-            sched_set_fg_pid(pid);
-            int code = 0;
-            task_wait(pid, &code);
-            sched_set_fg_pid(-1);
-        }
+        run_user_cmd("/bin/sh", 1, uargv);
     } else if (strcmp(argv[0], "ash") == 0) {
         char *uargv[] = { "/bin/ash", NULL };
         int pid = user_spawn("/bin/busybox", 1, uargv);
         if (pid < 0) {
             kprintf("Failed to launch BusyBox ash\n");
         } else {
-            sched_set_fg_pid(pid);
+            tty_attach(pid);
             int code = 0;
             task_wait(pid, &code);
-            sched_set_fg_pid(-1);
+            tty_detach();
         }
     } else if (strcmp(argv[0], "busybox") == 0) {
         argv[0] = "/bin/busybox";
         run_user_cmd("/bin/busybox", argc, argv);
+    } else if (strcmp(argv[0], "sysmon") == 0) {
+        char *uargv[] = { "/bin/sysmon", (argc > 1) ? argv[1] : NULL, NULL };
+        run_user_cmd("/bin/sysmon", (argc > 1) ? 2 : 1, uargv);
     } else if (strcmp(argv[0], "diskinfo") == 0) {
         ext2_print_info();
     } else if (strcmp(argv[0], "ls") == 0) {
@@ -508,6 +530,8 @@ static void run_command(const char *cmd) {
         phase5_self_test();
     } else if (strcmp(argv[0], "bbtest") == 0) {
         busybox_self_test();
+    } else if (strcmp(argv[0], "ttytest") == 0) {
+        tty_self_test();
     } else if (strcmp(argv[0], "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
@@ -533,7 +557,7 @@ static void debug_console_loop(void) {
     kprintf("myos> ");
 
     for (;;) {
-        int ch = uart_getc_blocking();
+        int ch = tty_kconsole_getc();
 
         if (ch == '\r' || ch == '\n') {
             kprintf("\n");
@@ -568,6 +592,7 @@ static void kconsole_thread(void *arg) {
     user_self_test();
     phase5_self_test();
     busybox_self_test();
+    tty_self_test();
 
     debug_console_loop();
 }
