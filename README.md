@@ -1,6 +1,6 @@
 # MyOS
 
-一个从零开始构建的 **RISC-V (`riscv64`)** 现代类 Linux / POSIX 操作系统——坚持 **SOTA 内核工程** 与 **终端优先 / 无头极致体验**（无 GUI，专注内核硬实力、TTY、`vi`/`ash`、多核 SMP、Ext2 存储与网络协议栈）。
+一个从零开始构建的 **RISC-V (`riscv64`)** 现代类 Linux / POSIX 操作系统——坚持 **“借鉴顶级 OS 架构思想 + 100% 自研实现”** 与 **终端优先 / 无头极致体验**（无 GUI，主打自研现代 Shell **`binary`**、TTY 行规程、彩色 **`sysmon`** TUI、多核 SMP、Ext2 存储与网络协议栈）。
 
 ## 快速开始（Linux / WSL2）
 
@@ -18,7 +18,7 @@ make
 make run
 ```
 
-> 退出 QEMU：按 `Ctrl-A` 然后按 `X`，或在内核控制台输入 `halt` 通过 OpenSBI 关机。进入内核后输入 `ash` 启动原生 **Alpine BusyBox 1.38.0** Shell（支持 `vi`/`less`/`stty`/`ash` 历史与 Tab 补全、`awk`/`sed`/`sha256sum`/`free` 等），输入 `sysmon` 启动 ANSI 彩色系统仪表盘 TUI，或输入 `sh` 启动自研极简 Shell。
+> 退出 QEMU：按 `Ctrl-A` 然后按 `X`，或在内核控制台输入 `halt` 通过 OpenSBI 关机。进入内核后输入 **`binary`** 启动自研主力 Shell（Fish 风格实时语法高亮、幽灵自动补全、Tab 补全、历史持久化、链式命令与作业控制），或输入 **`sysmon`** 启动 ANSI 彩色系统仪表盘 TUI。（可选：输入 `ash` 运行用于 Linux ABI 兼容性基准测试的原生 BusyBox 1.38.0。）
 
 ## 项目文档
 
@@ -32,9 +32,9 @@ make run
 - [x] Phase 2: 设备树（DTB）解析、PMM、Sv39 三级页表与 `kmalloc` 内核堆
 - [x] Phase 3: 类 Linux 进程模型（`task_struct`）、`switch_to` 抢占式调度、自旋锁与睡眠/唤醒
 - [x] Phase 4: VFS、USTAR `initramfs`、`/dev` & `/proc`、ELF64 加载、U-Mode 与 Linux 兼容系统调用
-- [x] Phase 5: 管道/信号、可写 `tmpfs`、VirtIO-Blk + Ext2 `/disk` 持久化存储、交互式 Unix Shell (`/bin/sh`)
-- [x] Phase 6 (SOTA Linux ABI): PMM 引用计数、CoW `fork()`、按需增长 1 MiB 用户栈、`mprotect`、惰性 RV64D FPU 切换、static-PIE (`ET_DYN`) + `auxv`、35+ 系统调用并原生运行 **Alpine BusyBox 1.38.0 (musl)**
-- [x] Phase 7: 现代 Linux TTY 子系统（Line Discipline、`termios`、100 Hz 阻塞 `ppoll`/`pselect6`、`O_NONBLOCK`、`Ctrl-C`/`Ctrl-D`/ANSI 转义、原生 `vi`/`ash` 历史与 Tab 补全/`less`/`stty` 与 `/bin/sysmon` 彩色 TUI 仪表盘）
+- [x] Phase 5: 管道/信号、可写 `tmpfs`、VirtIO-Blk + Ext2 `/disk` 持久化存储、自研交互式 Shell（现已演进为 `/bin/binary`）
+- [x] Phase 6 (SOTA Linux ABI): PMM 引用计数、CoW `fork()`、按需增长 1 MiB 用户栈、`mprotect`、惰性 RV64D FPU 切换、static-PIE (`ET_DYN`) + `auxv`、35+ 系统调用（以 Alpine BusyBox 1.38.0 作为可选 ABI 兼容基准验证通过）
+- [x] Phase 7: 现代 Linux TTY 子系统（Line Discipline、`termios`、100 Hz 阻塞 `ppoll`/`pselect6`、`O_NONBLOCK`、`Ctrl-C`/`Ctrl-D`/ANSI 转义）、**自研旗舰 Shell `/bin/binary`**（Fish 风格实时高亮、幽灵自动补全、Tab 补全、历史持久化、作业控制）与 **`/bin/sysmon`** 彩色 TUI 仪表盘
 - [ ] Phase 8: 多核 SMP（`-smp 4` + OpenSBI HSM、`tp` Per-CPU、核间中断 IPI 与远程 TLB Shootdown、`/proc/cpuinfo`）
 - [ ] Phase 9: 完整 Ext2 嵌套目录与增删改、LRU Block Cache（`e2fsck -fn` 零错误）与动态 `/proc/<pid>/*` 支撑 BusyBox `ps`/`top`
 - [ ] Phase 10: VirtIO-Net MMIO v2 网卡、轻量级 TCP/IP 协议栈与 POSIX Socket，打通终端 `ping` / DNS / `nc` / `wget`

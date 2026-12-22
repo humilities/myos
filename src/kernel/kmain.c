@@ -40,7 +40,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-7: SOTA TTY + BusyBox 1.38 + TUI       \n");
+    kprintf("   Phase 0-7: SOTA TTY + binary shell + TUI       \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -383,6 +383,29 @@ static void tty_self_test(void) {
     kprintf("[test] tty self-test passed!\n");
 }
 
+static void binary_self_test(void) {
+    kprintf("[test] running binary shell self-test (/bin/binary -c)...\n");
+
+    char *script =
+        "export X=myos && echo $X > /tmp/bin_t && echo ok >> /tmp/bin_t && "
+        "cat /tmp/bin_t | wc && false || echo fallback_$?";
+    char *argv[] = { "/bin/binary", "-c", script, NULL };
+    int pid = user_spawn("/bin/binary", 3, argv);
+    if (pid < 0) {
+        panic("bintest: failed to spawn /bin/binary");
+    }
+
+    tty_attach(pid);
+    int code = -1;
+    int wpid = task_wait(pid, &code);
+    tty_detach();
+    if (wpid != pid || code != 0) {
+        panic("bintest: /bin/binary failed (wpid=%d code=%d)", wpid, code);
+    }
+
+    kprintf("[test] binary shell self-test passed!\n");
+}
+
 static int split_args(char *line, char *argv[], int max_args) {
     int argc = 0;
     char *p = line;
@@ -427,7 +450,7 @@ static void print_help(void) {
     kprintf("  mem                 - Show DTB, PMM, Sv39, and heap status\n");
     kprintf("  ps                  - List tasks and scheduler statistics\n");
     kprintf("  spawn               - Spawn a background sleeping demo thread\n");
-    kprintf("  sh                  - Launch interactive U-Mode Unix shell (/bin/sh)\n");
+    kprintf("  binary              - Launch self-built SOTA shell (/bin/binary)\n");
     kprintf("  ash                 - Launch native Alpine BusyBox 1.38.0 ash shell\n");
     kprintf("  busybox [args]      - Run native BusyBox 1.38.0 applet\n");
     kprintf("  sysmon [--once]     - Launch ANSI color system dashboard TUI\n");
@@ -441,6 +464,7 @@ static void print_help(void) {
     kprintf("  phase5test          - Run /bin/phase5test (pipe/sig/tmpfs/ext2)\n");
     kprintf("  bbtest              - Run native BusyBox 1.38.0 ash/awk/sha256sum test\n");
     kprintf("  ttytest             - Run /bin/ttytest (termios/ppoll/pselect6/O_NONBLOCK)\n");
+    kprintf("  bintest             - Run /bin/binary -c self-test (env/chain/redir/pipe)\n");
     kprintf("  ebreak              - Trigger a recoverable ebreak exception\n");
     kprintf("  fault               - Trigger an Sv39 load page fault\n");
     kprintf("  panic               - Trigger a test kernel panic\n");
@@ -482,9 +506,9 @@ static void run_command(const char *cmd) {
         } else {
             kprintf("Spawned demo_bg (pid=%d, sleeps 1s)\n", pid);
         }
-    } else if (strcmp(argv[0], "sh") == 0) {
-        char *uargv[] = { "/bin/sh", NULL };
-        run_user_cmd("/bin/sh", 1, uargv);
+    } else if (strcmp(argv[0], "binary") == 0) {
+        char *uargv[] = { "/bin/binary", NULL };
+        run_user_cmd("/bin/binary", 1, uargv);
     } else if (strcmp(argv[0], "ash") == 0) {
         char *uargv[] = { "/bin/ash", NULL };
         int pid = user_spawn("/bin/busybox", 1, uargv);
@@ -532,6 +556,8 @@ static void run_command(const char *cmd) {
         busybox_self_test();
     } else if (strcmp(argv[0], "ttytest") == 0) {
         tty_self_test();
+    } else if (strcmp(argv[0], "bintest") == 0) {
+        binary_self_test();
     } else if (strcmp(argv[0], "ebreak") == 0) {
         __asm__ volatile("ebreak");
         kprintf("[test] returned cleanly from ebreak!\n");
@@ -593,6 +619,7 @@ static void kconsole_thread(void *arg) {
     phase5_self_test();
     busybox_self_test();
     tty_self_test();
+    binary_self_test();
 
     debug_console_loop();
 }

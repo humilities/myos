@@ -4,8 +4,10 @@
 
 **MyOS** 是一个基于 **RISC-V 64 (`riscv64`)** 架构、采用 **类 Linux / POSIX 风格** 的现代宏内核操作系统。  
 项目坚持两条核心路线：
-1. **业界现代 SOTA 内核工程**：摒弃过时的教学简化套路，直接对齐现代 Linux `riscv64` ABI（CoW `fork`、按需分页、惰性脏状态硬件 FPU 切换、static-PIE + `auxv`、现代 VirtIO MMIO v2、OpenSBI HSM/IPI/RFNC 多核扩展等）。
-2. **终端优先 / 无头极致体验（Terminal-First / Headless）**：不追求花哨的 GUI/Framebuffer 界面，而是把精力集中在终端生产力与内核硬实力上——完整的 TTY/Line Discipline、`termios`、`vi`/`less`/`ash` 交互体验、ANSI 彩色系统仪表盘 TUI、多核 SMP、可靠的 Ext2 存储与网络协议栈，让 MyOS 在纯终端里大放异彩。
+1. **业界现代 SOTA 架构思想，坚持自研实现**：我们所说的 SOTA 不是拿别人现成的用户态工具凑数，而是**汲取顶级现代系统（Linux / Fish / xv6 / seL4）的杰出架构与工程思想，用自己的代码从零实现**——包括 CoW `fork`、按需分页、惰性脏状态硬件 FPU 切换、static-PIE + `auxv`、现代 VirtIO MMIO v2、OpenSBI HSM/IPI/RFNC 多核扩展，以及自研现代终端 Shell **`binary`**（Fish 风格实时语法高亮、幽灵自动补全、Tab 补全、历史持久化、POSIX 作业控制）。
+2. **终端优先 / 无头极致体验（Terminal-First / Headless）**：不追求花哨的 GUI/Framebuffer 界面，而是把精力集中在终端生产力与内核硬实力上——完整的 TTY/Line Discipline、`termios`、自研 **`binary`** Shell、ANSI 彩色系统仪表盘 **`sysmon`**、多核 SMP、可靠的 Ext2 存储与网络协议栈，让 MyOS 在纯终端里大放异彩。
+
+> 关于 BusyBox：它仅作为**可选的 Linux `riscv64` ABI 兼容性基准测试**（验证我们的内核能否零修改运行真实发行版二进制），并非 MyOS 的主力 Shell。MyOS 的官方自研主力 Shell 是 **`/bin/binary`**。
 
 为什么选择 **RISC-V (`riscv64`) + 类 Linux**？
 1. **硬件架构极其干净**：没有 x86 历史包袱（无实模式/保护模式切换、无 GDT/IDT 分段包袱），特权级清晰（M-Mode 交给 OpenSBI，内核跑在 S-Mode，用户态跑在 U-Mode）。
@@ -22,7 +24,8 @@
 | **开发语言** | C (C11/C17) + RISC-V 汇编 (`.S`) | C 负责内核主体，汇编仅用于启动入口、Trap、FPU 与上下文切换 |
 | **固件 / 引导** | **OpenSBI** (QEMU 内置) | 运行在 M-Mode，初始化硬件并通过 `TIME`/`SRST`/`HSM`/`IPI`/`RFNC` 服务 S-Mode (`0x80200000`) |
 | **虚拟机** | **QEMU** (`qemu-system-riscv64`) | `-machine virt` + 现代 VirtIO MMIO v2（`-global virtio-mmio.force-legacy=false`） |
-| **用户态生态** | **musl libc + Alpine BusyBox 1.38.0** | static-PIE (`ET_DYN`) 原生执行，辅以自研极简 `user/` 测试与工具集 |
+| **自研主力用户态** | **`binary` Shell + `sysmon` TUI + `ulib`** | 100% 从零自研（零第三方 libc 依赖），Fish 风格实时高亮/自动补全/作业控制 |
+| **ABI 兼容基准（可选）** | Alpine BusyBox 1.38.0 (musl static-PIE) | 仅作 Linux `riscv64` 系统调用 ABI 回归测试“试金石”，非主力工具 |
 | **工具链** | `riscv64-linux-gnu-gcc` + `gdb-multiarch` | 支持内核与用户态交叉编译、单步调试及 `e2fsck` 镜像校验 |
 | **构建工具** | `Make` | 编译、打包 `initramfs`/Ext2 镜像、自动拉取 BusyBox 并一键启动 QEMU |
 
@@ -75,20 +78,21 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 - [x] **管道、重定向与信号**：实现 `pipe2`、`dup`/`dup3`、`chdir`/`getcwd` 与 `SIGINT`/`SIGKILL`/`SIGTERM`/`SIGCHLD`（支持 `Ctrl-C`）。
 - [x] **可写 `tmpfs` 与路径规范化**：挂载 `/tmp`，支持 `O_CREAT`/`O_TRUNC`/`O_APPEND`。
 - [x] **持久化存储**：实现现代 **VirtIO-Blk MMIO v2** 驱动并接入可读写 **Ext2**（挂载于 `/disk`），通过 `e2fsck -fn` 零错误与重启持久化验证。
-- [x] **自研交互式 Shell 与工具**：实现 `sh`（支持管道 `|` 与 `<`/`>` 重定向）、`echo`、`wc`、`grep`、`phase5test`。
+- [x] **自研交互式 Shell 与工具**：从零实现 `sh`（现已演进为 `/bin/binary`）、`echo`、`wc`、`grep`、`phase5test`。
 
 #### Phase 6：SOTA Linux RISC-V64 ABI & 原生 BusyBox 1.38.0
 - [x] **写时复制与按需分页**：PMM 引入页引用计数（`g_refcnt`），实现 CoW `fork()`（`PTE_COW`）、最大 1 MiB 按需增长用户栈与 `vmm_mprotect`。
 - [x] **惰性脏状态硬件 FPU 切换**：基于 `sstatus.FS` 实现 RV64D 浮点寄存器按需保存/恢复（`fpu.S`）。
 - [x] **static-PIE (`ET_DYN`) 与完整 `auxv`**：升级 ELF64 加载器支持 `load_bias` 重定位、16 字节对齐的 Linux 初始栈与完整辅助向量（`AT_*`），对齐 `tp` TLS 语义。
 - [x] **35+ Linux RISC-V64 系统调用与 `tmpfs` 完善**：补全 `fcntl`/`ioctl`/`mkdirat`/`unlinkat`/`renameat(2)`/`ftruncate`/`faccessat(2)`/`fchdir`/`lseek`/`readv`/`writev`/`ppoll`/`readlinkat`/`newfstatat`/`fstat`/`set_tid_address`/`set_robust_list`/`nanosleep`/`clock_gettime`/`rt_sigprocmask`/UID-GID/PGID-SID/`uname`/`umask`/`sysinfo`/`mprotect`/`prlimit64`/`getrandom`/`sync`、`MAP_FIXED`/文件映射 `mmap` 与 `WNOHANG` `wait4`。
-- [x] **原生 BusyBox 生态**：自动获取并集成 **Alpine Linux BusyBox 1.38.0 (musl static-PIE)**，在 `/bin/` 注册 38 个常用 applet 别名，验证 `ash`/`awk`/`sed`/`sha256sum`/`free` 等原生运行且无 `unsupported syscall` 日志。
+- [x] **Linux ABI 兼容基准验证**：引入 Alpine Linux BusyBox 1.38.0（musl static-PIE）作为可选测试基准，验证 `ash`/`awk`/`sed`/`sha256sum`/`free` 等真实发行版二进制可零修改原生运行，确认内核 ABI 对齐现代 Linux 且无 `unsupported syscall` 日志。
 
 #### Phase 7：现代 Linux TTY 子系统与极致终端体验
 - [x] 实现 **Line Discipline（行规程）** 与完整 Linux RISC-V64 **`termios`** 状态机（Canonical / Raw、`ECHO`/`ECHOE`/`ECHOK`/`ECHOCTL`/`ICRNL`/`ISIG`/`OPOST`/`ONLCR`、`TCGETS`/`TCSETS(W/F)`/`TCGETS2`/`TCSETS2`/`TCFLSH`/`FIONREAD`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCSCTTY`/`TIOCGSID`），注册 `/dev/console`、`/dev/tty`、`/dev/ttyS0`。
 - [x] 升级系统时钟至 **100 Hz**，实现无丢失唤醒的阻塞式 **`ppoll` / `pselect6`**、超时唤醒队列、`O_NONBLOCK` (`-EAGAIN`)、`EINTR`、完整进程组 `setpgid`/`getpgid`/`kill(-pgid)` 与 32 字节 `rt_sigaction`。
 - [x] 完整支持控制字符与转义序列：`Ctrl-C`（0.05s 杀前台进程且 `ash` 存活）、`Ctrl-D` (EOF)、退格/删词/删行与 ANSI 方向键，解锁原生 BusyBox **`vi`**、**`ash` 命令历史与 Tab 补全**、**`less`** 与 **`stty`**。
-- [x] 打造终端彩色 **Dashboard TUI**（`/bin/sysmon`，支持 `--once` 快照与 Raw 模式备用屏 500ms `ppoll` 实时刷新、排序与方向键选择）及自动化测试 `/bin/ttytest`。
+- [x] 打造自研旗舰 Shell **`/bin/binary`**（由 `sh` 演进而来，零外部库依赖，汲取 Fish/Zsh 现代设计思想）：Raw 模式行编辑、实时语法高亮（命令绿/红、操作符品红、引号黄、变量青、参数亮青、存在路径下划线）、历史幽灵自动补全（Ghost Autosuggestion）、智能 Tab 补全、历史持久化（`/tmp/.binary_history`）、`;`/`&&`/`||` 链式执行、`>`/`>>`/`<`/多级管道、环境变量与 `$?`/`$VAR` 展开、`alias`、POSIX 前台进程组作业控制（`setpgid` + `TIOCSPGRP`，`Ctrl-C` 0.02s 终止子任务）与 `-c` 脚本模式；修复 `user/crt0.S` 传递 Linux 标准 `envp`。
+- [x] 打造终端彩色 **Dashboard TUI**（`/bin/sysmon`，支持 `--once` 快照与 Raw 模式备用屏 500ms `ppoll` 实时刷新、排序与方向键选择）及自动化测试 `/bin/ttytest`、`/bin/binary -c` 自检。
 
 ---
 
@@ -137,7 +141,7 @@ myos/
 │   ├── lib/                    # kprintf.c、string.c、spinlock.c
 │   ├── include/                # 各子系统头文件与 CSR/SBI/ABI 定义
 │   └── kernel/                 # kmain.c 与系统初始化
-└── user/                       # crt0.S、ulib、user.ld、sh、sysmon（TUI）、ttytest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
+└── user/                       # crt0.S、ulib、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ttytest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
 ```
 
 ---

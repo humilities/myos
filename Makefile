@@ -72,7 +72,7 @@ OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
 
-USER_PROGS := hello ls cat forktest echo wc grep sh phase5test sysmon ttytest
+USER_PROGS := hello ls cat forktest echo wc grep binary phase5test sysmon ttytest
 USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
 BUSYBOX_CACHE := .cache/busybox
 BUSYBOX_APK_NAME := busybox-static-1.38.0-r13.apk

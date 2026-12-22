@@ -5,6 +5,7 @@
 #define SYS_dup3          24
 #define SYS_fcntl         25
 #define SYS_ioctl         29
+#define SYS_faccessat     48
 #define SYS_chdir         49
 #define SYS_openat        56
 #define SYS_close         57
@@ -20,6 +21,7 @@
 #define SYS_sched_yield   124
 #define SYS_kill          129
 #define SYS_rt_sigaction  134
+#define SYS_setpgid       154
 #define SYS_uname         160
 #define SYS_getpid        172
 #define SYS_getppid       173
@@ -95,6 +97,10 @@ int sys_openat(int dirfd, const char *path, uint32_t flags) {
     return (int)syscall6(SYS_openat, dirfd, (int64_t)(uintptr_t)path, flags, 0, 0, 0);
 }
 
+int sys_faccessat(int dirfd, const char *path) {
+    return (int)syscall6(SYS_faccessat, dirfd, (int64_t)(uintptr_t)path, 0, 0, 0, 0);
+}
+
 int sys_close(int fd) {
     return (int)syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
 }
@@ -152,6 +158,10 @@ int sys_getpid(void) {
 
 int sys_getppid(void) {
     return (int)syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
+}
+
+int sys_setpgid(int pid, int pgid) {
+    return (int)syscall6(SYS_setpgid, pid, pgid, 0, 0, 0, 0);
 }
 
 int sys_fork(void) {
