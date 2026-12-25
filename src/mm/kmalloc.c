@@ -5,7 +5,7 @@
 #include "string.h"
 
 #define HEAP_MAGIC         0x4B4D414CU /* "KMAL" */
-#define INITIAL_HEAP_PAGES 16UL
+#define INITIAL_HEAP_PAGES 32UL
 #define MIN_GROW_PAGES     4UL
 #define ALIGN16(x)         (((size_t)(x) + 15UL) & ~15UL)
 

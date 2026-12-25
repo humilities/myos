@@ -211,6 +211,7 @@ static int enqueue_task(struct task_struct *t, bool set_self_pgid) {
 
     struct task_struct *cur = mycpu()->current;
     t->pid = g_next_pid++;
+    t->start_tick = timer_get_ticks();
     if (set_self_pgid) {
         t->pgid = t->pid;
     }
@@ -224,6 +225,28 @@ static int enqueue_task(struct task_struct *t, bool set_self_pgid) {
 
     smp_send_resched_ipi_others();
     return pid;
+}
+
+static void pack_cmdline(struct task_struct *t, int argc, char *const argv[]) {
+    t->cmdline[0] = '\0';
+    t->cmdline_len = 0;
+    if (!argv || argc <= 0) {
+        return;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < argc && pos + 1 < sizeof(t->cmdline); i++) {
+        if (!argv[i]) {
+            continue;
+        }
+        size_t len = strlen(argv[i]);
+        if (pos + len + 1 >= sizeof(t->cmdline)) {
+            len = sizeof(t->cmdline) - pos - 1;
+        }
+        memcpy(t->cmdline + pos, argv[i], len);
+        pos += len;
+        t->cmdline[pos++] = '\0';
+    }
+    t->cmdline_len = pos;
 }
 
 static void destroy_task_resources(struct task_struct *t) {
@@ -412,6 +435,7 @@ int user_spawn(const char *path, int argc, char *const argv[]) {
     memset(t, 0, sizeof(*t));
     strncpy(t->name, path_basename(path), TASK_NAME_LEN - 1);
     strncpy(t->exec_path, path, VFS_PATH_MAX - 1);
+    pack_cmdline(t, argc, argv);
     t->umask = 0022U;
     t->kstack = kstack;
     t->kstack_size = TASK_KSTACK_SIZE;
@@ -488,6 +512,8 @@ int task_fork(struct trap_frame *parent_tf, uintptr_t child_stack) {
     memset(child, 0, sizeof(*child));
     strncpy(child->name, parent->name, TASK_NAME_LEN - 1);
     strncpy(child->exec_path, parent->exec_path, VFS_PATH_MAX - 1);
+    memcpy(child->cmdline, parent->cmdline, sizeof(child->cmdline));
+    child->cmdline_len = parent->cmdline_len;
     child->pgid = parent->pgid;
     child->umask = parent->umask;
     child->sig_mask = parent->sig_mask;
@@ -595,6 +621,7 @@ int task_execve(struct trap_frame *tf, const char *path, int argc, char *const a
     cur->name[TASK_NAME_LEN - 1] = '\0';
     strncpy(cur->exec_path, resolved, VFS_PATH_MAX - 1);
     cur->exec_path[VFS_PATH_MAX - 1] = '\0';
+    pack_cmdline(cur, argc, argv);
 
     if (old_pt) {
         vmm_destroy_user_pagetable(old_pt);
@@ -719,7 +746,7 @@ void sched_yield(void) {
     spin_unlock(&g_sched_lock);
 }
 
-bool sched_on_tick(void) {
+bool sched_on_tick(bool from_user) {
     struct cpu *c = mycpu();
     if (!g_sched_ready || !c || !c->current) {
         return false;
@@ -742,6 +769,15 @@ bool sched_on_tick(void) {
 
     struct task_struct *cur = c->current;
     cur->total_ticks++;
+    if (cur == c->idle) {
+        c->idle_ticks++;
+    } else if (from_user) {
+        c->user_ticks++;
+        cur->utime++;
+    } else {
+        c->sys_ticks++;
+        cur->stime++;
+    }
     if (cur->time_slice > 0U) {
         cur->time_slice--;
     }
@@ -1203,4 +1239,497 @@ void task_check_signals(struct trap_frame *tf) {
     if (fatal_sig > 0) {
         task_exit(128 + fatal_sig);
     }
+}
+
+/* ---------- Phase 9: dynamic /proc formatters ---------- */
+
+static void fmt_append_hex(char *buf, size_t cap, size_t *pos, uint64_t val, int min_digits) {
+    static const char hex[] = "0123456789abcdef";
+    char tmp[16];
+    int i = 0;
+    if (val == 0) {
+        tmp[i++] = '0';
+    } else {
+        while (val > 0 && i < 16) {
+            tmp[i++] = hex[val & 0xFU];
+            val >>= 4;
+        }
+    }
+    while (i < min_digits && i < 16) {
+        tmp[i++] = '0';
+    }
+    while (i > 0) {
+        fmt_append_char(buf, cap, pos, tmp[--i]);
+    }
+}
+
+static char task_state_linux_char(enum task_state st) {
+    switch (st) {
+        case TASK_RUNNING:  return 'R';
+        case TASK_RUNNABLE: return 'R';
+        case TASK_SLEEPING: return 'S';
+        case TASK_ZOMBIE:   return 'Z';
+        default:            return 'S';
+    }
+}
+
+static const char *task_state_linux_str(enum task_state st) {
+    switch (st) {
+        case TASK_RUNNING:  return "R (running)";
+        case TASK_RUNNABLE: return "R (running)";
+        case TASK_SLEEPING: return "S (sleeping)";
+        case TASK_ZOMBIE:   return "Z (zombie)";
+        default:            return "S (sleeping)";
+    }
+}
+
+static struct task_struct *find_task_by_pid_locked(int pid) {
+    if (pid == 0) {
+        return &g_idle_tasks[0];
+    }
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (g_tasks[i] && g_tasks[i]->pid == pid) {
+            return g_tasks[i];
+        }
+    }
+    return NULL;
+}
+
+static uint64_t count_user_pages_locked(pagetable_t pt) {
+    if (!pt) {
+        return 0;
+    }
+    uint64_t pages = 0;
+    for (uint64_t i2 = 0; i2 < 2; i2++) {
+        pte_t pte2 = pt[i2];
+        if (!(pte2 & PTE_V) || (pte2 & (PTE_R | PTE_W | PTE_X))) {
+            continue;
+        }
+        pagetable_t l1 = (pagetable_t)(((pte2 >> 10) << PAGE_SHIFT));
+        for (uint64_t i1 = 0; i1 < 512; i1++) {
+            pte_t pte1 = l1[i1];
+            if (!(pte1 & PTE_V) || (pte1 & (PTE_R | PTE_W | PTE_X))) {
+                continue;
+            }
+            pagetable_t l0 = (pagetable_t)(((pte1 >> 10) << PAGE_SHIFT));
+            for (uint64_t i0 = 0; i0 < 512; i0++) {
+                pte_t pte0 = l0[i0];
+                if ((pte0 & (PTE_V | PTE_U)) == (PTE_V | PTE_U)) {
+                    pages++;
+                }
+            }
+        }
+    }
+    return pages;
+}
+
+static const char *classify_user_va(const struct task_struct *t, uintptr_t va) {
+    if (va >= USER_STACK_TOP - USER_STACK_MAX_SIZE && va < USER_STACK_TOP) {
+        return "[stack]";
+    }
+    if (t->brk_start != 0 && va >= t->brk_start && va < PAGE_ALIGN_UP(t->brk_cur)) {
+        return "[heap]";
+    }
+    if (va >= USER_MMAP_BASE && va < USER_STACK_TOP - USER_STACK_MAX_SIZE) {
+        return "[anon]";
+    }
+    if (t->exec_path[0] != '\0') {
+        return t->exec_path;
+    }
+    return "[anon]";
+}
+
+bool sched_task_exists(int pid) {
+    spin_lock(&g_sched_lock);
+    bool exists = (find_task_by_pid_locked(pid) != NULL);
+    spin_unlock(&g_sched_lock);
+    return exists;
+}
+
+size_t sched_list_pids(int *out, size_t max_count) {
+    size_t n = 0;
+    spin_lock(&g_sched_lock);
+    if (n < max_count) {
+        out[n++] = 0;
+    }
+    for (int i = 1; i < MAX_TASKS && n < max_count; i++) {
+        if (g_tasks[i]) {
+            out[n++] = g_tasks[i]->pid;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+    return n;
+}
+
+size_t sched_format_proc_status(int pid, char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+
+    spin_lock(&g_sched_lock);
+    struct task_struct *t = find_task_by_pid_locked(pid);
+    if (!t) {
+        spin_unlock(&g_sched_lock);
+        return 0;
+    }
+    uint64_t rss_pages = count_user_pages_locked(t->user_pgtbl);
+    uint64_t rss_kb = rss_pages * (PAGE_SIZE / 1024UL);
+    char name[TASK_NAME_LEN];
+    strncpy(name, t->name, TASK_NAME_LEN - 1);
+    name[TASK_NAME_LEN - 1] = '\0';
+    enum task_state st = t->state;
+    int tpid = t->pid;
+    int ppid = t->ppid;
+    int pgid = t->pgid;
+    uint32_t umask = t->umask;
+    uint64_t ctxt = t->switches;
+    spin_unlock(&g_sched_lock);
+
+    size_t pos = 0;
+    fmt_append_str(buf, cap, &pos, "Name:\t");
+    fmt_append_str(buf, cap, &pos, name);
+    fmt_append_str(buf, cap, &pos, "\nUmask:\t0");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)((umask >> 6) & 7U));
+    fmt_append_u64(buf, cap, &pos, (uint64_t)((umask >> 3) & 7U));
+    fmt_append_u64(buf, cap, &pos, (uint64_t)(umask & 7U));
+    fmt_append_str(buf, cap, &pos, "\nState:\t");
+    fmt_append_str(buf, cap, &pos, task_state_linux_str(st));
+    fmt_append_str(buf, cap, &pos, "\nTgid:\t");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)tpid);
+    fmt_append_str(buf, cap, &pos, "\nPid:\t");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)tpid);
+    fmt_append_str(buf, cap, &pos, "\nPPid:\t");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)ppid);
+    fmt_append_str(buf, cap, &pos, "\nPgid:\t");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)pgid);
+    fmt_append_str(buf, cap, &pos, "\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\nVmSize:\t");
+    fmt_append_u64(buf, cap, &pos, rss_kb);
+    fmt_append_str(buf, cap, &pos, " kB\nVmRSS:\t");
+    fmt_append_u64(buf, cap, &pos, rss_kb);
+    fmt_append_str(buf, cap, &pos, " kB\nvoluntary_ctxt_switches:\t");
+    fmt_append_u64(buf, cap, &pos, ctxt);
+    fmt_append_char(buf, cap, &pos, '\n');
+    return pos;
+}
+
+size_t sched_format_proc_cmdline(int pid, char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    spin_lock(&g_sched_lock);
+    struct task_struct *t = find_task_by_pid_locked(pid);
+    if (!t || t->cmdline_len == 0) {
+        spin_unlock(&g_sched_lock);
+        return 0;
+    }
+    size_t n = t->cmdline_len;
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(buf, t->cmdline, n);
+    spin_unlock(&g_sched_lock);
+    return n;
+}
+
+size_t sched_format_proc_stat(int pid, char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+
+    spin_lock(&g_sched_lock);
+    struct task_struct *t = find_task_by_pid_locked(pid);
+    if (!t) {
+        spin_unlock(&g_sched_lock);
+        return 0;
+    }
+    uint64_t rss_pages = count_user_pages_locked(t->user_pgtbl);
+    uint64_t vsize = rss_pages * PAGE_SIZE;
+    int tpid = t->pid;
+    int ppid = t->ppid;
+    int pgid = t->pgid;
+    int lcpu = t->last_cpu;
+    char state_c = task_state_linux_char(t->state);
+    uint64_t utime = t->utime;
+    uint64_t stime = t->stime + (t->user_pgtbl ? 0 : t->total_ticks);
+    uint64_t start = t->start_tick;
+    char name[TASK_NAME_LEN];
+    strncpy(name, t->name, TASK_NAME_LEN - 1);
+    name[TASK_NAME_LEN - 1] = '\0';
+    spin_unlock(&g_sched_lock);
+
+    size_t pos = 0;
+    fmt_append_u64(buf, cap, &pos, (uint64_t)tpid);
+    fmt_append_str(buf, cap, &pos, " (");
+    fmt_append_str(buf, cap, &pos, name);
+    fmt_append_str(buf, cap, &pos, ") ");
+    fmt_append_char(buf, cap, &pos, state_c);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, (uint64_t)ppid);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, (uint64_t)pgid);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, (uint64_t)pgid);
+    /* tty_nr tpgid flags minflt cminflt majflt cmajflt */
+    fmt_append_str(buf, cap, &pos, " 0 ");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)(g_fg_pid > 0 ? g_fg_pid : 0));
+    fmt_append_str(buf, cap, &pos, " 0 0 0 0 0 ");
+    fmt_append_u64(buf, cap, &pos, utime);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, stime);
+    /* cutime cstime priority nice num_threads itrealvalue starttime vsize rss */
+    fmt_append_str(buf, cap, &pos, " 0 0 20 0 1 0 ");
+    fmt_append_u64(buf, cap, &pos, start);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, vsize);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, rss_pages);
+    /* Fields 25..39: rsslim..processor (field 39 = last_cpu) */
+    fmt_append_str(buf, cap, &pos, " 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 0 ");
+    fmt_append_u64(buf, cap, &pos, (uint64_t)lcpu);
+    fmt_append_char(buf, cap, &pos, '\n');
+    return pos;
+}
+
+static void emit_map_line(char *buf, size_t cap, size_t *pos,
+                          uintptr_t start, uintptr_t end,
+                          uint64_t perm, const char *label) {
+    fmt_append_hex(buf, cap, pos, (uint64_t)start, 8);
+    fmt_append_char(buf, cap, pos, '-');
+    fmt_append_hex(buf, cap, pos, (uint64_t)end, 8);
+    fmt_append_char(buf, cap, pos, ' ');
+    fmt_append_char(buf, cap, pos, (perm & PTE_R) ? 'r' : '-');
+    fmt_append_char(buf, cap, pos, (perm & (PTE_W | PTE_COW)) ? 'w' : '-');
+    fmt_append_char(buf, cap, pos, (perm & PTE_X) ? 'x' : '-');
+    fmt_append_str(buf, cap, pos, "p 00000000 00:00 0  ");
+    fmt_append_str(buf, cap, pos, label);
+    fmt_append_char(buf, cap, pos, '\n');
+}
+
+size_t sched_format_proc_maps(int pid, char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    size_t pos = 0;
+
+    spin_lock(&g_sched_lock);
+    struct task_struct *t = find_task_by_pid_locked(pid);
+    if (!t || !t->user_pgtbl) {
+        spin_unlock(&g_sched_lock);
+        return 0;
+    }
+
+    pagetable_t pt = t->user_pgtbl;
+    bool in_run = false;
+    uintptr_t run_start = 0, run_end = 0;
+    uint64_t run_perm = 0;
+    const char *run_label = "";
+
+    for (uint64_t i2 = 0; i2 < 2; i2++) {
+        pte_t pte2 = pt[i2];
+        if (!(pte2 & PTE_V) || (pte2 & (PTE_R | PTE_W | PTE_X))) {
+            continue;
+        }
+        pagetable_t l1 = (pagetable_t)(((pte2 >> 10) << PAGE_SHIFT));
+        for (uint64_t i1 = 0; i1 < 512; i1++) {
+            pte_t pte1 = l1[i1];
+            if (!(pte1 & PTE_V) || (pte1 & (PTE_R | PTE_W | PTE_X))) {
+                continue;
+            }
+            pagetable_t l0 = (pagetable_t)(((pte1 >> 10) << PAGE_SHIFT));
+            for (uint64_t i0 = 0; i0 < 512; i0++) {
+                pte_t pte0 = l0[i0];
+                if ((pte0 & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) {
+                    continue;
+                }
+                uintptr_t va = (uintptr_t)((i2 << 30) | (i1 << 21) | (i0 << 12));
+                uint64_t perm = pte0 & (PTE_R | PTE_W | PTE_X | PTE_COW);
+                const char *lbl = classify_user_va(t, va);
+                if (in_run && va == run_end && perm == run_perm && lbl == run_label) {
+                    run_end += PAGE_SIZE;
+                } else {
+                    if (in_run) {
+                        emit_map_line(buf, cap, &pos, run_start, run_end, run_perm, run_label);
+                    }
+                    in_run = true;
+                    run_start = va;
+                    run_end = va + PAGE_SIZE;
+                    run_perm = perm;
+                    run_label = lbl;
+                }
+            }
+        }
+    }
+    if (in_run) {
+        emit_map_line(buf, cap, &pos, run_start, run_end, run_perm, run_label);
+    }
+    spin_unlock(&g_sched_lock);
+    return pos;
+}
+
+size_t sched_format_system_stat(char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    size_t pos = 0;
+    int ncpus = smp_num_cpus();
+
+    uint64_t sum_user = 0, sum_sys = 0, sum_idle = 0, sum_ctxt = 0, sum_intr = 0;
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        sum_user += c->user_ticks;
+        sum_sys  += c->sys_ticks;
+        sum_idle += c->idle_ticks;
+        sum_ctxt += c->switches;
+        sum_intr += c->ticks + c->ext_irqs + c->ipis;
+    }
+
+    fmt_append_str(buf, cap, &pos, "cpu  ");
+    fmt_append_u64(buf, cap, &pos, sum_user);
+    fmt_append_str(buf, cap, &pos, " 0 ");
+    fmt_append_u64(buf, cap, &pos, sum_sys);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, sum_idle);
+    fmt_append_str(buf, cap, &pos, " 0 0 0 0 0 0\n");
+
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        fmt_append_str(buf, cap, &pos, "cpu");
+        fmt_append_u64(buf, cap, &pos, (uint64_t)c->cpu_id);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_u64(buf, cap, &pos, c->user_ticks);
+        fmt_append_str(buf, cap, &pos, " 0 ");
+        fmt_append_u64(buf, cap, &pos, c->sys_ticks);
+        fmt_append_char(buf, cap, &pos, ' ');
+        fmt_append_u64(buf, cap, &pos, c->idle_ticks);
+        fmt_append_str(buf, cap, &pos, " 0 0 0 0 0 0\n");
+    }
+
+    uint64_t running = 0, blocked = 0, total_procs = 0;
+    spin_lock(&g_sched_lock);
+    total_procs = (uint64_t)g_next_pid;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (!g_tasks[i]) continue;
+        if (g_tasks[i]->state == TASK_RUNNING || g_tasks[i]->state == TASK_RUNNABLE) {
+            running++;
+        } else if (g_tasks[i]->state == TASK_SLEEPING) {
+            blocked++;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+
+    fmt_append_str(buf, cap, &pos, "intr ");
+    fmt_append_u64(buf, cap, &pos, sum_intr);
+    fmt_append_str(buf, cap, &pos, "\nctxt ");
+    fmt_append_u64(buf, cap, &pos, sum_ctxt);
+    fmt_append_str(buf, cap, &pos, "\nbtime 0\nprocesses ");
+    fmt_append_u64(buf, cap, &pos, total_procs);
+    fmt_append_str(buf, cap, &pos, "\nprocs_running ");
+    fmt_append_u64(buf, cap, &pos, (running > 0) ? running : 1ULL);
+    fmt_append_str(buf, cap, &pos, "\nprocs_blocked ");
+    fmt_append_u64(buf, cap, &pos, blocked);
+    fmt_append_char(buf, cap, &pos, '\n');
+    return pos;
+}
+
+size_t sched_format_loadavg(char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    uint64_t running = 0, total = (uint64_t)smp_online_count();
+    int last_pid = 0;
+
+    spin_lock(&g_sched_lock);
+    last_pid = (g_next_pid > 0) ? (g_next_pid - 1) : 0;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        if (!g_tasks[i]) continue;
+        total++;
+        if (g_tasks[i]->state == TASK_RUNNING || g_tasks[i]->state == TASK_RUNNABLE) {
+            running++;
+        }
+    }
+    spin_unlock(&g_sched_lock);
+
+    size_t pos = 0;
+    fmt_append_str(buf, cap, &pos, "0.00 0.00 0.00 ");
+    fmt_append_u64(buf, cap, &pos, running);
+    fmt_append_char(buf, cap, &pos, '/');
+    fmt_append_u64(buf, cap, &pos, total);
+    fmt_append_char(buf, cap, &pos, ' ');
+    fmt_append_u64(buf, cap, &pos, (uint64_t)last_pid);
+    fmt_append_char(buf, cap, &pos, '\n');
+    return pos;
+}
+
+size_t sched_format_interrupts(char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    size_t pos = 0;
+    int ncpus = smp_num_cpus();
+
+    fmt_append_str(buf, cap, &pos, "      ");
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        fmt_append_str(buf, cap, &pos, "CPU");
+        fmt_append_u64(buf, cap, &pos, (uint64_t)c->cpu_id);
+        fmt_append_str(buf, cap, &pos, "      ");
+    }
+    fmt_append_char(buf, cap, &pos, '\n');
+
+    /* Row 1: S-Mode Timer (IRQ 5) */
+    fmt_append_str(buf, cap, &pos, "  5:  ");
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        fmt_append_u64(buf, cap, &pos, c->ticks);
+        fmt_append_str(buf, cap, &pos, "  ");
+    }
+    fmt_append_str(buf, cap, &pos, " SBI-timer\n");
+
+    /* Row 2: UART0 PLIC external IRQ 10 */
+    fmt_append_str(buf, cap, &pos, " 10:  ");
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        fmt_append_u64(buf, cap, &pos, c->uart_irqs);
+        fmt_append_str(buf, cap, &pos, "  ");
+    }
+    fmt_append_str(buf, cap, &pos, " PLIC-uart0\n");
+
+    /* Row 3: S-Mode IPI (IRQ 1) */
+    fmt_append_str(buf, cap, &pos, "IPI:  ");
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        fmt_append_u64(buf, cap, &pos, c->ipis);
+        fmt_append_str(buf, cap, &pos, "  ");
+    }
+    fmt_append_str(buf, cap, &pos, " SBI-IPI resched\n");
+
+    /* Row 4: Remote TLB shootdowns */
+    fmt_append_str(buf, cap, &pos, "TLB:  ");
+    fmt_append_u64(buf, cap, &pos, smp_tlb_shootdown_count());
+    fmt_append_str(buf, cap, &pos, "  SBI-RFNC sfence.vma\n");
+    return pos;
+}
+
+uint64_t sched_total_idle_ticks(void) {
+    uint64_t sum = 0;
+    int ncpus = smp_num_cpus();
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (c && c->online) {
+            sum += c->idle_ticks;
+        }
+    }
+    return sum;
 }

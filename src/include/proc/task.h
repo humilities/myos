@@ -71,6 +71,8 @@ struct task_struct {
     uint32_t umask;
     char name[TASK_NAME_LEN];
     char exec_path[VFS_PATH_MAX];
+    char cmdline[128];
+    size_t cmdline_len;
     enum task_state state;
     int exit_code;
 
@@ -97,6 +99,9 @@ struct task_struct {
     uint32_t time_slice;
     int last_cpu;
     uint64_t total_ticks;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t start_tick;
     uint64_t switches;
 
     void *sleep_chan;
@@ -140,7 +145,7 @@ void sched_set_fg_pid(int pid);
 int sched_get_fg_pid(void);
 
 void sched_yield(void);
-bool sched_on_tick(void);
+bool sched_on_tick(bool from_user);
 
 void task_sleep(void *chan, struct spinlock *lk);
 void task_sleep_timeout(void *chan, struct spinlock *lk, uint64_t deadline_tick);
@@ -155,5 +160,16 @@ void sched_reap_orphans(void);
 void sched_idle_loop(void) __attribute__((noreturn));
 size_t sched_format_tasks(char *buf, size_t cap);
 void sched_print_tasks(void);
+
+bool sched_task_exists(int pid);
+size_t sched_list_pids(int *out, size_t max_count);
+size_t sched_format_proc_status(int pid, char *buf, size_t cap);
+size_t sched_format_proc_cmdline(int pid, char *buf, size_t cap);
+size_t sched_format_proc_stat(int pid, char *buf, size_t cap);
+size_t sched_format_proc_maps(int pid, char *buf, size_t cap);
+size_t sched_format_system_stat(char *buf, size_t cap);
+size_t sched_format_loadavg(char *buf, size_t cap);
+size_t sched_format_interrupts(char *buf, size_t cap);
+uint64_t sched_total_idle_ticks(void);
 
 #endif /* MYOS_PROC_TASK_H */

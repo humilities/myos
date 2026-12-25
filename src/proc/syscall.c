@@ -2,6 +2,7 @@
 #include "arch/riscv64/csr.h"
 #include "arch/riscv64/trap.h"
 #include "drivers/tty.h"
+#include "fs/ext2.h"
 #include "fs/pipe.h"
 #include "fs/vfs.h"
 #include "kprintf.h"
@@ -186,7 +187,9 @@ static int64_t sys_chdir(uintptr_t path_uptr) {
     if (!vn) {
         return -ENOENT;
     }
-    if (vn->type != VNODE_DIR) {
+    bool is_dir = (vn->type == VNODE_DIR);
+    vnode_put(vn);
+    if (!is_dir) {
         return -ENOTDIR;
     }
     strncpy(cur->cwd, resolved, VFS_PATH_MAX - 1);
@@ -392,7 +395,12 @@ static int64_t sys_faccessat(int dirfd, uintptr_t path_uptr) {
     if (vfs_resolve_path(cur->cwd, path, resolved, sizeof(resolved)) != 0) {
         return -EINVAL;
     }
-    return vfs_lookup(resolved) ? 0 : -ENOENT;
+    struct vnode *vn = vfs_lookup(resolved);
+    if (!vn) {
+        return -ENOENT;
+    }
+    vnode_put(vn);
+    return 0;
 }
 
 static int64_t sys_readlinkat(int dirfd, uintptr_t path_uptr, uintptr_t buf_uptr, size_t bufsiz) {
@@ -466,6 +474,7 @@ static int64_t sys_newfstatat(int dirfd, uintptr_t path_uptr, uintptr_t st_uptr,
     }
     struct linux_stat st;
     fill_stat(vn, &st);
+    vnode_put(vn);
     return (copy_to_user(cur->user_pgtbl, st_uptr, &st, sizeof(st)) == 0) ? 0 : -EFAULT;
 }
 
@@ -1281,7 +1290,7 @@ void syscall_dispatch(struct trap_frame *tf) {
             ret = sys_fstat((int)tf->a0, (uintptr_t)tf->a1);
             break;
         case SYS_sync:
-            ret = 0;
+            ret = (ext2_sync() == 0) ? 0 : -5;
             break;
         case SYS_exit:
         case SYS_exit_group:

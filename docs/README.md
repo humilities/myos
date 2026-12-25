@@ -29,6 +29,7 @@
 | **Phase 6** | [phase6.md](./phase6.md) | SOTA Linux ABI：PMM 引用计数、CoW `fork`、惰性 RV64D FPU、static-PIE + `auxv` | ✅ |
 | **Phase 7** | [phase7.md](./phase7.md) | 现代 Linux TTY 行规程、阻塞 `ppoll`/`pselect6`、自研 `binary` Shell 与 `sysmon` TUI | ✅ |
 | **Phase 8** | [phase8.md](./phase8.md) | 多核 SMP（`-smp 4`、OpenSBI HSM、`tp` Per-CPU、IPI 与 RFNC 远程 TLB Shootdown） | ✅ |
+| **Phase 9** | [phase9.md](./phase9.md) | 完整 Ext2 嵌套目录/CRUD、LRU Block Cache（98.4% 命中率）与动态 `/proc` 可观测性 | ✅ |
 
 ---
 

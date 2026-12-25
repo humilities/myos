@@ -5,16 +5,22 @@
 #define SYS_dup3          24
 #define SYS_fcntl         25
 #define SYS_ioctl         29
+#define SYS_mkdirat       34
+#define SYS_unlinkat      35
+#define SYS_renameat      38
+#define SYS_ftruncate     46
 #define SYS_faccessat     48
 #define SYS_chdir         49
 #define SYS_openat        56
 #define SYS_close         57
 #define SYS_pipe2         59
 #define SYS_getdents64    61
+#define SYS_lseek         62
 #define SYS_read          63
 #define SYS_write         64
 #define SYS_pselect6      72
 #define SYS_ppoll         73
+#define SYS_sync          81
 #define SYS_exit          93
 #define SYS_nanosleep     101
 #define SYS_clock_gettime 113
@@ -99,6 +105,31 @@ int sys_openat(int dirfd, const char *path, uint32_t flags) {
 
 int sys_faccessat(int dirfd, const char *path) {
     return (int)syscall6(SYS_faccessat, dirfd, (int64_t)(uintptr_t)path, 0, 0, 0, 0);
+}
+
+int sys_mkdirat(int dirfd, const char *path, uint32_t mode) {
+    return (int)syscall6(SYS_mkdirat, dirfd, (int64_t)(uintptr_t)path, mode, 0, 0, 0);
+}
+
+int sys_unlinkat(int dirfd, const char *path, uint32_t flags) {
+    return (int)syscall6(SYS_unlinkat, dirfd, (int64_t)(uintptr_t)path, flags, 0, 0, 0);
+}
+
+int sys_renameat(int olddirfd, const char *oldp, int newdirfd, const char *newp) {
+    return (int)syscall6(SYS_renameat, olddirfd, (int64_t)(uintptr_t)oldp,
+                         newdirfd, (int64_t)(uintptr_t)newp, 0, 0);
+}
+
+int sys_ftruncate(int fd, int64_t length) {
+    return (int)syscall6(SYS_ftruncate, fd, length, 0, 0, 0, 0);
+}
+
+int64_t sys_lseek(int fd, int64_t offset, int whence) {
+    return syscall6(SYS_lseek, fd, offset, whence, 0, 0, 0);
+}
+
+int sys_sync(void) {
+    return (int)syscall6(SYS_sync, 0, 0, 0, 0, 0, 0);
 }
 
 int sys_close(int fd) {

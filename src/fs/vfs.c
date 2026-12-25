@@ -2,6 +2,7 @@
 #include "arch/riscv64/cpu.h"
 #include "arch/riscv64/trap.h"
 #include "drivers/tty.h"
+#include "fs/bcache.h"
 #include "lib/spinlock.h"
 #include "mm/kmalloc.h"
 #include "mm/pmm.h"
@@ -100,17 +101,20 @@ static ssize_t proc_uptime_read(struct vnode *vn, size_t offset, void *buf, size
     UNUSED(vn);
     uint64_t ticks = timer_get_ticks();
     uint64_t frac = ((ticks % TIMER_FREQ_HZ) * 100ULL) / TIMER_FREQ_HZ;
+    uint64_t idle_ticks = sched_total_idle_ticks();
+    uint64_t ifrac = ((idle_ticks % TIMER_FREQ_HZ) * 100ULL) / TIMER_FREQ_HZ;
     char tmp[64];
     struct strbuf sb = { .buf = tmp, .cap = sizeof(tmp), .len = 0 };
     sb_append_u64(&sb, ticks / TIMER_FREQ_HZ);
     sb_append_char(&sb, '.');
-    if (frac < 10ULL) {
-        sb_append_char(&sb, '0');
-    }
+    if (frac < 10ULL) sb_append_char(&sb, '0');
     sb_append_u64(&sb, frac);
-    sb_append_str(&sb, " (ticks=");
-    sb_append_u64(&sb, ticks);
-    sb_append_str(&sb, ")\n");
+    sb_append_char(&sb, ' ');
+    sb_append_u64(&sb, idle_ticks / TIMER_FREQ_HZ);
+    sb_append_char(&sb, '.');
+    if (ifrac < 10ULL) sb_append_char(&sb, '0');
+    sb_append_u64(&sb, ifrac);
+    sb_append_char(&sb, '\n');
     return slice_read(tmp, sb.len, offset, buf, count);
 }
 
@@ -130,20 +134,25 @@ static ssize_t proc_meminfo_read(struct vnode *vn, size_t offset, void *buf, siz
     UNUSED(vn);
     struct pmm_stats st;
     pmm_get_stats(&st);
+    struct bcache_stats bs;
+    bcache_get_stats(&bs);
 
-    uint64_t total_kb = st.total_pages * (PAGE_SIZE / 1024UL);
-    uint64_t used_kb  = st.used_pages  * (PAGE_SIZE / 1024UL);
-    uint64_t free_kb  = st.free_pages  * (PAGE_SIZE / 1024UL);
+    uint64_t total_kb  = st.total_pages * (PAGE_SIZE / 1024UL);
+    uint64_t free_kb   = st.free_pages  * (PAGE_SIZE / 1024UL);
+    uint64_t buf_kb    = (uint64_t)bs.valid_count * (PAGE_SIZE / 1024UL);
+    uint64_t avail_kb  = free_kb + buf_kb;
 
-    char tmp[256];
+    char tmp[320];
     struct strbuf sb = { .buf = tmp, .cap = sizeof(tmp), .len = 0 };
-    sb_append_str(&sb, "MemTotal:  ");
+    sb_append_str(&sb, "MemTotal:       ");
     sb_append_u64(&sb, total_kb);
-    sb_append_str(&sb, " kB\nMemUsed:   ");
-    sb_append_u64(&sb, used_kb);
-    sb_append_str(&sb, " kB\nMemFree:   ");
+    sb_append_str(&sb, " kB\nMemFree:        ");
     sb_append_u64(&sb, free_kb);
-    sb_append_str(&sb, " kB\nPageSize:  4096 B\n");
+    sb_append_str(&sb, " kB\nMemAvailable:   ");
+    sb_append_u64(&sb, avail_kb);
+    sb_append_str(&sb, " kB\nBuffers:        ");
+    sb_append_u64(&sb, buf_kb);
+    sb_append_str(&sb, " kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nPageSize:       4096 B\n");
     return slice_read(tmp, sb.len, offset, buf, count);
 }
 
@@ -159,11 +168,93 @@ static ssize_t proc_cpuinfo_read(struct vnode *vn, size_t offset, void *buf, siz
     return n;
 }
 
-static const struct vnode_ops g_proc_version_ops = { .read = proc_version_read };
-static const struct vnode_ops g_proc_uptime_ops  = { .read = proc_uptime_read };
-static const struct vnode_ops g_proc_meminfo_ops = { .read = proc_meminfo_read };
-static const struct vnode_ops g_proc_tasks_ops   = { .read = proc_tasks_read };
-static const struct vnode_ops g_proc_cpuinfo_ops = { .read = proc_cpuinfo_read };
+static ssize_t proc_stat_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char *tmp = (char *)kmalloc(2048);
+    if (!tmp) {
+        return -1;
+    }
+    size_t len = sched_format_system_stat(tmp, 2048);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
+}
+
+static ssize_t proc_loadavg_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char tmp[128];
+    size_t len = sched_format_loadavg(tmp, sizeof(tmp));
+    return slice_read(tmp, len, offset, buf, count);
+}
+
+static ssize_t proc_interrupts_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char *tmp = (char *)kmalloc(1024);
+    if (!tmp) {
+        return -1;
+    }
+    size_t len = sched_format_interrupts(tmp, 1024);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
+}
+
+static ssize_t proc_bcache_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char tmp[512];
+    size_t len = bcache_format_stats(tmp, sizeof(tmp));
+    return slice_read(tmp, len, offset, buf, count);
+}
+
+static ssize_t proc_pid_status_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    int pid = (int)(uintptr_t)vn->priv;
+    char *tmp = (char *)kmalloc(1024);
+    if (!tmp) return -1;
+    size_t len = sched_format_proc_status(pid, tmp, 1024);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
+}
+
+static ssize_t proc_pid_cmdline_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    int pid = (int)(uintptr_t)vn->priv;
+    char tmp[128];
+    size_t len = sched_format_proc_cmdline(pid, tmp, sizeof(tmp));
+    return slice_read(tmp, len, offset, buf, count);
+}
+
+static ssize_t proc_pid_stat_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    int pid = (int)(uintptr_t)vn->priv;
+    char tmp[512];
+    size_t len = sched_format_proc_stat(pid, tmp, sizeof(tmp));
+    return slice_read(tmp, len, offset, buf, count);
+}
+
+static ssize_t proc_pid_maps_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    int pid = (int)(uintptr_t)vn->priv;
+    char *tmp = (char *)kmalloc(4096);
+    if (!tmp) return -1;
+    size_t len = sched_format_proc_maps(pid, tmp, 4096);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
+}
+
+static const struct vnode_ops g_proc_version_ops    = { .read = proc_version_read };
+static const struct vnode_ops g_proc_uptime_ops     = { .read = proc_uptime_read };
+static const struct vnode_ops g_proc_meminfo_ops    = { .read = proc_meminfo_read };
+static const struct vnode_ops g_proc_tasks_ops      = { .read = proc_tasks_read };
+static const struct vnode_ops g_proc_cpuinfo_ops    = { .read = proc_cpuinfo_read };
+static const struct vnode_ops g_proc_stat_ops       = { .read = proc_stat_read };
+static const struct vnode_ops g_proc_loadavg_ops    = { .read = proc_loadavg_read };
+static const struct vnode_ops g_proc_interrupts_ops = { .read = proc_interrupts_read };
+static const struct vnode_ops g_proc_bcache_ops     = { .read = proc_bcache_read };
+static const struct vnode_ops g_proc_pid_status_ops  = { .read = proc_pid_status_read };
+static const struct vnode_ops g_proc_pid_cmdline_ops = { .read = proc_pid_cmdline_read };
+static const struct vnode_ops g_proc_pid_stat_ops    = { .read = proc_pid_stat_read };
+static const struct vnode_ops g_proc_pid_maps_ops    = { .read = proc_pid_maps_read };
+static const struct vnode_ops g_proc_root_ops       = { 0 };
+static const struct vnode_ops g_proc_pid_dir_ops    = { 0 };
 
 /* ---------- Writable /tmp (tmpfs) ---------- */
 
@@ -419,7 +510,10 @@ void vfs_init(void) {
     vfs_mkdir_p("/bin");
     vfs_mkdir_p("/dev");
     vfs_mkdir_p("/etc");
-    vfs_mkdir_p("/proc");
+    struct vnode *proc_dir = vfs_mkdir_p("/proc");
+    if (proc_dir) {
+        proc_dir->ops = &g_proc_root_ops;
+    }
     struct vnode *tmp_dir = vfs_mkdir_p("/tmp");
     if (tmp_dir) {
         tmp_dir->ops = &g_tmpfs_dir_ops;
@@ -432,11 +526,15 @@ void vfs_init(void) {
     vfs_add_file("/dev/null",    VNODE_CHARDEV, &g_null_ops,   NULL, 0);
     vfs_add_file("/dev/zero",    VNODE_CHARDEV, &g_zero_ops,   NULL, 0);
 
-    vfs_add_file("/proc/version", VNODE_FILE, &g_proc_version_ops, NULL, 0);
-    vfs_add_file("/proc/uptime",  VNODE_FILE, &g_proc_uptime_ops,  NULL, 0);
-    vfs_add_file("/proc/meminfo", VNODE_FILE, &g_proc_meminfo_ops, NULL, 0);
-    vfs_add_file("/proc/tasks",   VNODE_FILE, &g_proc_tasks_ops,   NULL, 0);
-    vfs_add_file("/proc/cpuinfo", VNODE_FILE, &g_proc_cpuinfo_ops, NULL, 0);
+    vfs_add_file("/proc/version",    VNODE_FILE, &g_proc_version_ops,    NULL, 0);
+    vfs_add_file("/proc/uptime",     VNODE_FILE, &g_proc_uptime_ops,     NULL, 0);
+    vfs_add_file("/proc/meminfo",    VNODE_FILE, &g_proc_meminfo_ops,    NULL, 0);
+    vfs_add_file("/proc/tasks",      VNODE_FILE, &g_proc_tasks_ops,      NULL, 0);
+    vfs_add_file("/proc/cpuinfo",    VNODE_FILE, &g_proc_cpuinfo_ops,    NULL, 0);
+    vfs_add_file("/proc/stat",       VNODE_FILE, &g_proc_stat_ops,       NULL, 0);
+    vfs_add_file("/proc/loadavg",    VNODE_FILE, &g_proc_loadavg_ops,    NULL, 0);
+    vfs_add_file("/proc/interrupts", VNODE_FILE, &g_proc_interrupts_ops, NULL, 0);
+    vfs_add_file("/proc/bcache",     VNODE_FILE, &g_proc_bcache_ops,     NULL, 0);
 }
 
 int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size) {
@@ -499,11 +597,166 @@ int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_s
     return 0;
 }
 
+static bool parse_pid_str(const char *s, int *out_pid) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    if (strcmp(s, "self") == 0) {
+        struct task_struct *cur = task_current();
+        if (!cur) return false;
+        *out_pid = cur->pid;
+        return true;
+    }
+    int val = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        val = val * 10 + (s[i] - '0');
+        if (val > 1000000) return false;
+    }
+    *out_pid = val;
+    return true;
+}
+
+static struct vnode *alloc_dynamic_vnode(const char *name, enum vnode_type type,
+                                         const struct vnode_ops *ops, int pid, uint64_t ino) {
+    struct vnode *vn = (struct vnode *)kmalloc(sizeof(struct vnode));
+    if (!vn) {
+        return NULL;
+    }
+    memset(vn, 0, sizeof(*vn));
+    vn->ino = ino;
+    strncpy(vn->name, name, VFS_NAME_MAX - 1);
+    vn->type = type;
+    vn->ops = ops;
+    vn->priv = (void *)(uintptr_t)pid;
+    vn->is_dynamic = true;
+    vn->refcount = 1;
+    return vn;
+}
+
+static struct vnode *proc_lookup_dynamic(const char *path) {
+    if (!path || strncmp(path, "/proc/", 6) != 0) {
+        return NULL;
+    }
+    const char *p = path + 6;
+    char comp1[VFS_NAME_MAX];
+    char comp2[VFS_NAME_MAX];
+    if (!next_component(&p, comp1, sizeof(comp1))) {
+        return NULL;
+    }
+    int pid = -1;
+    if (!parse_pid_str(comp1, &pid) || !sched_task_exists(pid)) {
+        return NULL;
+    }
+
+    uint64_t base_ino = 0x100000ULL + (uint64_t)pid * 16ULL;
+    if (!next_component(&p, comp2, sizeof(comp2))) {
+        return alloc_dynamic_vnode(comp1, VNODE_DIR, &g_proc_pid_dir_ops, pid, base_ino);
+    }
+
+    char extra[VFS_NAME_MAX];
+    if (next_component(&p, extra, sizeof(extra))) {
+        return NULL;
+    }
+
+    if (strcmp(comp2, "status") == 0) {
+        return alloc_dynamic_vnode("status", VNODE_FILE, &g_proc_pid_status_ops, pid, base_ino + 1);
+    }
+    if (strcmp(comp2, "cmdline") == 0) {
+        return alloc_dynamic_vnode("cmdline", VNODE_FILE, &g_proc_pid_cmdline_ops, pid, base_ino + 2);
+    }
+    if (strcmp(comp2, "stat") == 0) {
+        return alloc_dynamic_vnode("stat", VNODE_FILE, &g_proc_pid_stat_ops, pid, base_ino + 3);
+    }
+    if (strcmp(comp2, "maps") == 0) {
+        return alloc_dynamic_vnode("maps", VNODE_FILE, &g_proc_pid_maps_ops, pid, base_ino + 4);
+    }
+    return NULL;
+}
+
+void vnode_put(struct vnode *vn) {
+    if (!vn || !vn->is_dynamic) {
+        return;
+    }
+    bool should_free = false;
+    spin_lock(&g_vfs_lock);
+    vn->refcount--;
+    if (vn->refcount <= 0) {
+        should_free = true;
+    }
+    spin_unlock(&g_vfs_lock);
+    if (should_free) {
+        kfree(vn);
+    }
+}
+
 struct vnode *vfs_lookup(const char *path) {
     spin_lock(&g_vfs_lock);
     struct vnode *vn = lookup_locked(path);
     spin_unlock(&g_vfs_lock);
+    if (vn) {
+        return vn;
+    }
+    return proc_lookup_dynamic(path);
+}
+
+struct vnode *vfs_attach_child(struct vnode *dir, const char *name, enum vnode_type type,
+                               const struct vnode_ops *ops, void *priv, size_t size) {
+    if (!dir || !name || name[0] == '\0') {
+        return NULL;
+    }
+    spin_lock(&g_vfs_lock);
+    struct vnode *existing = find_child_locked(dir, name);
+    if (existing) {
+        existing->type = type;
+        existing->ops = ops;
+        existing->priv = priv;
+        existing->size = size;
+        spin_unlock(&g_vfs_lock);
+        return existing;
+    }
+    struct vnode *vn = alloc_vnode(name, type, ops, priv, size);
+    if (vn) {
+        add_child_locked(dir, vn);
+    }
+    spin_unlock(&g_vfs_lock);
     return vn;
+}
+
+static struct vnode *detach_child_locked(struct vnode *dir, const char *name);
+
+void vfs_detach_and_free_child(struct vnode *dir, struct vnode *child) {
+    if (!dir || !child) {
+        return;
+    }
+    spin_lock(&g_vfs_lock);
+    struct vnode *detached = detach_child_locked(dir, child->name);
+    spin_unlock(&g_vfs_lock);
+    if (detached) {
+        kfree(detached);
+    }
+}
+
+void vfs_move_child(struct vnode *old_dir, struct vnode *new_dir,
+                    struct vnode *src, const char *new_name, struct vnode *replaced) {
+    if (!old_dir || !new_dir || !src || !new_name) {
+        return;
+    }
+    struct vnode *freed = NULL;
+    spin_lock(&g_vfs_lock);
+    if (replaced) {
+        freed = detach_child_locked(new_dir, replaced->name);
+    }
+    detach_child_locked(old_dir, src->name);
+    strncpy(src->name, new_name, VFS_NAME_MAX - 1);
+    src->name[VFS_NAME_MAX - 1] = '\0';
+    add_child_locked(new_dir, src);
+    spin_unlock(&g_vfs_lock);
+    if (freed) {
+        kfree(freed);
+    }
 }
 
 struct vnode *vfs_mkdir_p(const char *path) {
@@ -577,12 +830,14 @@ struct file *vfs_open_at(const char *cwd, const char *path, uint32_t flags) {
 
     if ((flags & O_TRUNC) && vn->type == VNODE_FILE && vn->ops && vn->ops->truncate) {
         if (vn->ops->truncate(vn) != 0) {
+            vnode_put(vn);
             return NULL;
         }
     }
 
     struct file *f = (struct file *)kmalloc(sizeof(struct file));
     if (!f) {
+        vnode_put(vn);
         return NULL;
     }
     f->vnode = vn;
@@ -640,18 +895,23 @@ int vfs_mkdir_at(const char *cwd, const char *path) {
         spin_unlock(&g_vfs_lock);
         return -17; /* -EEXIST */
     }
-    if (!is_tmpfs_dir(parent)) {
+    if (is_tmpfs_dir(parent)) {
+        struct vnode *nd = alloc_vnode(leaf, VNODE_DIR, &g_tmpfs_dir_ops, NULL, 0);
+        if (!nd) {
+            spin_unlock(&g_vfs_lock);
+            return -12; /* -ENOMEM */
+        }
+        add_child_locked(parent, nd);
         spin_unlock(&g_vfs_lock);
-        return -30; /* -EROFS */
+        return 0;
     }
-    struct vnode *nd = alloc_vnode(leaf, VNODE_DIR, &g_tmpfs_dir_ops, NULL, 0);
-    if (!nd) {
-        spin_unlock(&g_vfs_lock);
-        return -12; /* -ENOMEM */
-    }
-    add_child_locked(parent, nd);
+    const struct vnode_ops *ops = parent->ops;
     spin_unlock(&g_vfs_lock);
-    return 0;
+
+    if (ops && ops->mkdir) {
+        return ops->mkdir(parent, leaf, NULL);
+    }
+    return -30; /* -EROFS */
 }
 
 int vfs_unlink_at(const char *cwd, const char *path, bool is_dir) {
@@ -670,10 +930,6 @@ int vfs_unlink_at(const char *cwd, const char *path, bool is_dir) {
     if (!parent) {
         spin_unlock(&g_vfs_lock);
         return -2; /* -ENOENT */
-    }
-    if (!is_tmpfs_dir(parent)) {
-        spin_unlock(&g_vfs_lock);
-        return -30; /* -EROFS */
     }
     struct vnode *target = find_child_locked(parent, leaf);
     if (!target) {
@@ -694,18 +950,28 @@ int vfs_unlink_at(const char *cwd, const char *path, bool is_dir) {
         return -21; /* -EISDIR */
     }
 
-    detach_child_locked(parent, leaf);
+    if (is_tmpfs_dir(parent)) {
+        detach_child_locked(parent, leaf);
+        spin_unlock(&g_vfs_lock);
+
+        if (target->type == VNODE_FILE && target->ops == &g_tmpfs_file_ops && target->priv) {
+            struct tmpfs_data *td = (struct tmpfs_data *)target->priv;
+            if (td->data) {
+                kfree(td->data);
+            }
+            kfree(td);
+        }
+        kfree(target);
+        return 0;
+    }
+
+    const struct vnode_ops *ops = parent->ops;
     spin_unlock(&g_vfs_lock);
 
-    if (target->type == VNODE_FILE && target->ops == &g_tmpfs_file_ops && target->priv) {
-        struct tmpfs_data *td = (struct tmpfs_data *)target->priv;
-        if (td->data) {
-            kfree(td->data);
-        }
-        kfree(td);
+    if (ops && ops->unlink) {
+        return ops->unlink(parent, leaf, target, is_dir);
     }
-    kfree(target);
-    return 0;
+    return -30; /* -EROFS */
 }
 
 int vfs_rename_at(const char *cwd, const char *oldp, const char *newp) {
@@ -731,10 +997,6 @@ int vfs_rename_at(const char *cwd, const char *oldp, const char *newp) {
         spin_unlock(&g_vfs_lock);
         return -2; /* -ENOENT */
     }
-    if (!is_tmpfs_dir(od) || !is_tmpfs_dir(nd)) {
-        spin_unlock(&g_vfs_lock);
-        return -30; /* -EROFS */
-    }
     struct vnode *src = find_child_locked(od, old_leaf);
     if (!src) {
         spin_unlock(&g_vfs_lock);
@@ -742,28 +1004,53 @@ int vfs_rename_at(const char *cwd, const char *oldp, const char *newp) {
     }
     struct vnode *dst = find_child_locked(nd, new_leaf);
     if (dst) {
-        if (dst->type == VNODE_DIR) {
+        if (src->type != VNODE_DIR && dst->type == VNODE_DIR) {
             spin_unlock(&g_vfs_lock);
             return -21; /* -EISDIR */
         }
-        replaced = detach_child_locked(nd, new_leaf);
+        if (src->type == VNODE_DIR && dst->type != VNODE_DIR) {
+            spin_unlock(&g_vfs_lock);
+            return -20; /* -ENOTDIR */
+        }
     }
 
-    detach_child_locked(od, old_leaf);
-    strncpy(src->name, new_leaf, VFS_NAME_MAX - 1);
-    src->name[VFS_NAME_MAX - 1] = '\0';
-    add_child_locked(nd, src);
+    if (is_tmpfs_dir(od) && is_tmpfs_dir(nd)) {
+        if (dst) {
+            if (dst->type == VNODE_DIR && dst->first_child) {
+                spin_unlock(&g_vfs_lock);
+                return -39; /* -ENOTEMPTY */
+            }
+            replaced = detach_child_locked(nd, new_leaf);
+        }
+
+        detach_child_locked(od, old_leaf);
+        strncpy(src->name, new_leaf, VFS_NAME_MAX - 1);
+        src->name[VFS_NAME_MAX - 1] = '\0';
+        add_child_locked(nd, src);
+        spin_unlock(&g_vfs_lock);
+
+        if (replaced) {
+            if (replaced->type == VNODE_FILE && replaced->ops == &g_tmpfs_file_ops && replaced->priv) {
+                struct tmpfs_data *td = (struct tmpfs_data *)replaced->priv;
+                if (td->data) kfree(td->data);
+                kfree(td);
+            }
+            kfree(replaced);
+        }
+        return 0;
+    }
+
+    const struct vnode_ops *oops = od->ops;
+    const struct vnode_ops *nops = nd->ops;
     spin_unlock(&g_vfs_lock);
 
-    if (replaced) {
-        if (replaced->type == VNODE_FILE && replaced->ops == &g_tmpfs_file_ops && replaced->priv) {
-            struct tmpfs_data *td = (struct tmpfs_data *)replaced->priv;
-            if (td->data) kfree(td->data);
-            kfree(td);
-        }
-        kfree(replaced);
+    if (oops != nops) {
+        return -18; /* -EXDEV */
     }
-    return 0;
+    if (oops && oops->rename) {
+        return oops->rename(od, old_leaf, nd, new_leaf, src, dst);
+    }
+    return -30; /* -EROFS */
 }
 
 struct file *vfs_file_dup(struct file *f) {
@@ -791,6 +1078,9 @@ void vfs_close(struct file *f) {
     if (should_free) {
         if (f->vnode && f->vnode->ops && f->vnode->ops->close) {
             f->vnode->ops->close(f);
+        }
+        if (f->vnode) {
+            vnode_put(f->vnode);
         }
         kfree(f);
     }
@@ -852,6 +1142,9 @@ int vfs_ftruncate(struct vnode *vn, size_t length) {
         spin_unlock(&g_vfs_lock);
         return 0;
     }
+    if (vn->ops && vn->ops->truncate_len) {
+        return vn->ops->truncate_len(vn, length);
+    }
     if (length == 0 && vn->ops && vn->ops->truncate) {
         return vn->ops->truncate(vn);
     }
@@ -877,6 +1170,42 @@ static uint8_t vnode_dtype(enum vnode_type type) {
     }
 }
 
+static size_t emit_dirent(uint8_t *out, size_t count, size_t written,
+                          uint64_t ino, int64_t next_off, uint8_t dtype, const char *name) {
+    size_t name_len = strlen(name);
+    size_t reclen = (offsetof(struct linux_dirent64, d_name) + name_len + 1U + 7U) & ~7U;
+    if (written + reclen > count) {
+        return 0;
+    }
+    struct linux_dirent64 *ent = (struct linux_dirent64 *)(out + written);
+    memset(ent, 0, reclen);
+    ent->d_ino = ino;
+    ent->d_off = next_off;
+    ent->d_reclen = (uint16_t)reclen;
+    ent->d_type = dtype;
+    memcpy(ent->d_name, name, name_len + 1U);
+    return reclen;
+}
+
+static void u32_to_dec(uint32_t v, char *out) {
+    char tmp[16];
+    int i = 0;
+    if (v == 0) {
+        out[0] = '0';
+        out[1] = '\0';
+        return;
+    }
+    while (v > 0) {
+        tmp[i++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    int j = 0;
+    while (i > 0) {
+        out[j++] = tmp[--i];
+    }
+    out[j] = '\0';
+}
+
 ssize_t vfs_getdents64(struct file *f, void *buf, size_t count) {
     if (!f || !f->vnode || f->vnode->type != VNODE_DIR) {
         return -1;
@@ -884,11 +1213,33 @@ ssize_t vfs_getdents64(struct file *f, void *buf, size_t count) {
 
     uint8_t *out = (uint8_t *)buf;
     size_t written = 0;
-
-    spin_lock(&g_vfs_lock);
     struct vnode *dir = f->vnode;
 
-    while (true) {
+    /* Dynamic /proc/<pid> directory listing */
+    if (dir->ops == &g_proc_pid_dir_ops) {
+        static const char *const entries[] = { ".", "..", "status", "cmdline", "stat", "maps" };
+        static const uint8_t dtypes[] = { DT_DIR, DT_DIR, DT_REG, DT_REG, DT_REG, DT_REG };
+        int pid = (int)(uintptr_t)dir->priv;
+        uint64_t base_ino = 0x100000ULL + (uint64_t)pid * 16ULL;
+        while (f->offset < ARRAY_SIZE(entries)) {
+            size_t r = emit_dirent(out, count, written,
+                                   base_ino + f->offset,
+                                   (int64_t)(f->offset + 1),
+                                   dtypes[f->offset], entries[f->offset]);
+            if (r == 0) break;
+            written += r;
+            f->offset++;
+        }
+        return (ssize_t)written;
+    }
+
+    spin_lock(&g_vfs_lock);
+    size_t static_children = 0;
+    for (struct vnode *c = dir->first_child; c; c = c->next_sibling) {
+        static_children++;
+    }
+
+    while (f->offset < 2 + static_children) {
         uint64_t ino = 0;
         uint8_t dtype = DT_UNKNOWN;
         const char *name = NULL;
@@ -916,24 +1267,43 @@ ssize_t vfs_getdents64(struct file *f, void *buf, size_t count) {
             name = c->name;
         }
 
-        size_t name_len = strlen(name);
-        size_t reclen = (offsetof(struct linux_dirent64, d_name) + name_len + 1U + 7U) & ~7U;
-        if (written + reclen > count) {
-            break;
+        size_t r = emit_dirent(out, count, written, ino, (int64_t)(f->offset + 1), dtype, name);
+        if (r == 0) {
+            spin_unlock(&g_vfs_lock);
+            return (ssize_t)written;
         }
-
-        struct linux_dirent64 *ent = (struct linux_dirent64 *)(out + written);
-        memset(ent, 0, reclen);
-        ent->d_ino = ino;
-        ent->d_off = (int64_t)(f->offset + 1);
-        ent->d_reclen = (uint16_t)reclen;
-        ent->d_type = dtype;
-        memcpy(ent->d_name, name, name_len + 1U);
-
-        written += reclen;
+        written += r;
         f->offset++;
     }
-
+    bool is_proc_root = (dir->ops == &g_proc_root_ops);
     spin_unlock(&g_vfs_lock);
+
+    /* Append dynamic live PID directories inside /proc */
+    if (is_proc_root) {
+        int pids[MAX_TASKS + 1];
+        size_t npids = sched_list_pids(pids, ARRAY_SIZE(pids));
+        size_t base = 2 + static_children;
+
+        while (f->offset == base) {
+            size_t r = emit_dirent(out, count, written, 0x1FFFF0ULL,
+                                   (int64_t)(f->offset + 1), DT_DIR, "self");
+            if (r == 0) return (ssize_t)written;
+            written += r;
+            f->offset++;
+        }
+        size_t pid_base = base + 1;
+        while (f->offset >= pid_base && (f->offset - pid_base) < npids) {
+            int p = pids[f->offset - pid_base];
+            char pstr[16];
+            u32_to_dec((uint32_t)p, pstr);
+            size_t r = emit_dirent(out, count, written,
+                                   0x100000ULL + (uint64_t)p * 16ULL,
+                                   (int64_t)(f->offset + 1), DT_DIR, pstr);
+            if (r == 0) break;
+            written += r;
+            f->offset++;
+        }
+    }
+
     return (ssize_t)written;
 }

@@ -44,7 +44,13 @@ struct vnode_ops {
     ssize_t (*read)(struct vnode *vn, size_t offset, void *buf, size_t count);
     ssize_t (*write)(struct vnode *vn, size_t offset, const void *buf, size_t count);
     int (*truncate)(struct vnode *vn);
+    int (*truncate_len)(struct vnode *vn, size_t length);
     struct vnode *(*create)(struct vnode *dir, const char *name);
+    int (*mkdir)(struct vnode *dir, const char *name, struct vnode **out);
+    int (*unlink)(struct vnode *dir, const char *name, struct vnode *target, bool is_dir);
+    int (*rename)(struct vnode *old_dir, const char *old_name,
+                  struct vnode *new_dir, const char *new_name,
+                  struct vnode *src, struct vnode *dst);
     short (*poll)(struct vnode *vn, short events);
     void (*close)(struct file *f);
 };
@@ -56,6 +62,8 @@ struct vnode {
     size_t size;
     const struct vnode_ops *ops;
     void *priv;
+    bool is_dynamic;
+    int refcount;
 
     struct vnode *parent;
     struct vnode *first_child;
@@ -80,9 +88,15 @@ struct linux_dirent64 {
 void vfs_init(void);
 int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size);
 struct vnode *vfs_lookup(const char *path);
+void vnode_put(struct vnode *vn);
 struct vnode *vfs_mkdir_p(const char *path);
 struct vnode *vfs_add_file(const char *path, enum vnode_type type,
                            const struct vnode_ops *ops, void *priv, size_t size);
+struct vnode *vfs_attach_child(struct vnode *dir, const char *name, enum vnode_type type,
+                               const struct vnode_ops *ops, void *priv, size_t size);
+void vfs_detach_and_free_child(struct vnode *dir, struct vnode *child);
+void vfs_move_child(struct vnode *old_dir, struct vnode *new_dir,
+                    struct vnode *src, const char *new_name, struct vnode *replaced);
 
 struct file *vfs_open(const char *path, uint32_t flags);
 struct file *vfs_open_at(const char *cwd, const char *path, uint32_t flags);

@@ -53,8 +53,10 @@ static void handle_external_irq(void) {
         return;
     }
 
+    mycpu()->ext_irqs++;
     switch (irq) {
         case UART0_IRQ:
+            mycpu()->uart_irqs++;
             uart_handle_irq();
             break;
         default:
@@ -65,13 +67,13 @@ static void handle_external_irq(void) {
     plic_complete(hartid, irq);
 }
 
-static void handle_timer_irq(void) {
+static void handle_timer_irq(bool from_user) {
     mycpu()->ticks++;
     if (cpu_id() == 0) {
         g_ticks++;
     }
     sbi_set_timer(rdtime() + TIMER_INTERVAL);
-    if (irq_noff() == 0 && sched_on_tick()) {
+    if (irq_noff() == 0 && sched_on_tick(from_user)) {
         sched_yield();
     }
 }
@@ -114,7 +116,7 @@ void trap_handler(struct trap_frame *tf) {
     if (is_irq) {
         switch (code) {
             case IRQ_S_TIMER:
-                handle_timer_irq();
+                handle_timer_irq(from_user);
                 break;
             case IRQ_S_EXT:
                 handle_external_irq();

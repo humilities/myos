@@ -38,6 +38,7 @@ make run
 - [Phase 6：SOTA Linux ABI（CoW `fork`、惰性 RV64D FPU、static-PIE + `auxv`）](./docs/phase6.md)
 - [Phase 7：现代 Linux TTY 行规程、阻塞 `ppoll`/`pselect6`、`binary` Shell 与 `sysmon` TUI](./docs/phase7.md)
 - [Phase 8：多核 SMP（`-smp 4`、OpenSBI HSM、`tp` Per-CPU、IPI 与 RFNC 远程 TLB Shootdown）](./docs/phase8.md)
+- [Phase 9：完整 Ext2 嵌套目录/CRUD、LRU Block Cache 与动态 `/proc` 可观测性](./docs/phase9.md)
 
 ## 当前状态
 
@@ -51,5 +52,5 @@ make run
 - [x] Phase 6 (SOTA Linux ABI): PMM 引用计数、CoW `fork()`、按需增长 1 MiB 用户栈、`mprotect`、惰性 RV64D FPU 切换、static-PIE (`ET_DYN`) + `auxv`、35+ 系统调用（以 Alpine BusyBox 1.38.0 作为可选 ABI 兼容基准验证通过）
 - [x] Phase 7: 现代 Linux TTY 子系统（Line Discipline、`termios`、100 Hz 阻塞 `ppoll`/`pselect6`、`O_NONBLOCK`、`Ctrl-C`/`Ctrl-D`/ANSI 转义）、**自研旗舰 Shell `/bin/binary`**（Fish 风格实时高亮、幽灵自动补全、Tab 补全、历史持久化、作业控制）与 **`/bin/sysmon`** 彩色 TUI 仪表盘
 - [x] Phase 8: 多核 SMP（`-smp 4` + OpenSBI HSM、`tp` Per-CPU 双态迁移保护、Per-CPU 自旋锁、核间中断 IPI 与 RFNC 远程 TLB Shootdown、`/proc/cpuinfo` 与 `sysmon`/`smptest`）
-- [ ] Phase 9: 完整 Ext2 嵌套目录与增删改、LRU Block Cache（`e2fsck -fn` 零错误）与动态 `/proc/<pid>/*` 支撑 BusyBox `ps`/`top`
+- [x] Phase 9: 完整 Ext2 嵌套目录与增删改（单间接块大文件 + 任意长度 `ftruncate`）、64×4 KiB LRU Block Cache（98.4% 命中率，`e2fsck -fn` 零错误）与动态 `/proc/<pid>/*`、`/proc/stat`、`/proc/loadavg`、`/proc/bcache`、`/proc/interrupts`（支撑原生 BusyBox `ps`/`top`）
 - [ ] Phase 10: VirtIO-Net MMIO v2 网卡、轻量级 TCP/IP 协议栈与 POSIX Socket，打通终端 `ping` / DNS / `nc` / `wget`

@@ -23,6 +23,11 @@ struct cpu {
 
     /* Per-CPU accounting */
     uint64_t ticks;
+    uint64_t user_ticks;
+    uint64_t sys_ticks;
+    uint64_t idle_ticks;
+    uint64_t uart_irqs;
+    uint64_t ext_irqs;
     uint64_t ipis;
     uint64_t switches;
 

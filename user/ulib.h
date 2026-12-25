@@ -20,6 +20,12 @@ typedef int64_t ssize_t;
 #define O_APPEND   0x400U
 #define O_NONBLOCK 0x800U
 
+#define AT_REMOVEDIR 0x200U
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
 #define F_GETFL 3
 #define F_SETFL 4
 
@@ -146,6 +152,12 @@ int sys_fcntl(int fd, int cmd, uint64_t arg);
 int sys_ioctl(int fd, uint64_t req, void *argp);
 int sys_openat(int dirfd, const char *path, uint32_t flags);
 int sys_faccessat(int dirfd, const char *path);
+int sys_mkdirat(int dirfd, const char *path, uint32_t mode);
+int sys_unlinkat(int dirfd, const char *path, uint32_t flags);
+int sys_renameat(int olddirfd, const char *oldp, int newdirfd, const char *newp);
+int sys_ftruncate(int fd, int64_t length);
+int64_t sys_lseek(int fd, int64_t offset, int whence);
+int sys_sync(void);
 int sys_close(int fd);
 int sys_pipe2(int pipefd[2], uint32_t flags);
 ssize_t sys_read(int fd, void *buf, size_t count);

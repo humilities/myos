@@ -45,7 +45,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ## 4. 分阶段开发路线图（Milestones）
 
-### 已完成阶段（Phase 0–8）
+### 已完成阶段（Phase 0–9）
 
 #### Phase 0：点火起飞 —— S-Mode 与串口输出
 - [x] 编写 `Makefile` 与链接脚本 `linker.ld`（内核入口地址 `0x80200000`，符合 OpenSBI 约定）。
@@ -103,14 +103,16 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ---
 
-### 规划阶段（Phase 9–10：终端优先 SOTA 路线图）
-
 #### Phase 9：完整 Ext2、LRU Block Cache 与内核可观测性
 **目标**：补齐工业级存储路径与动态 `/proc` 视图，让原生系统监控工具开箱即用。
-- [ ] 支持 Ext2 **多级嵌套目录** 与完整目录/文件修改操作（`mkdir`、`unlink`、`rmdir`、`rename`、间接块大文件读写）。
-- [ ] 引入 **LRU Block Cache**（缓冲池、脏块标记、`sync` 写回与淘汰策略），降低 VirtIO-Blk I/O 开销。
-- [ ] 在复杂读写、断电/重启场景下持续保证 **`e2fsck -fn` 零错误**。
-- [ ] 实现动态 **`/proc/<pid>/*`**（`status`/`cmdline`/`stat`/`maps`）、**`/proc/stat`** 与 **`/proc/interrupts`**，原生驱动 BusyBox **`ps`** 与 **`top`**。
+- [x] 支持 Ext2 **多级嵌套目录** 与完整目录/文件修改操作（`mkdir`、`unlink`、`rmdir`、`rename`、单间接块大文件读写与任意长度 `ftruncate`）。
+- [x] 引入 **LRU Block Cache**（64 × 4 KiB 缓冲池、哈希 + 双向 LRU、脏块标记、零读分配、`sync` 写回与淘汰策略），实测命中率 **98.4%**，大幅降低 VirtIO-Blk I/O 开销。
+- [x] 在复杂读写、断电/重启场景下持续保证 **`e2fsck -fn` 零错误**（Pass 1–5 全部 0 错误，修复小 `i_dtime` 被误判为 orphan 链表问题）。
+- [x] 实现动态 **`/proc/<pid>/*`**（`status`/`cmdline`/`stat`/`maps`）、**`/proc/stat`**、**`/proc/loadavg`**、**`/proc/bcache`** 与 **`/proc/interrupts`**，原生驱动 BusyBox **`ps`** 与 **`top`**。
+
+---
+
+### 规划阶段（Phase 10：终端优先 SOTA 路线图）
 
 #### Phase 10：VirtIO-Net 网卡与轻量级 TCP/IP 协议栈
 **目标**：让 MyOS 接入现代网络，在纯终端里实现真正联网。
@@ -126,7 +128,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 > **强制规范**：每完成一个 Phase，必须同步编写对应的 `docs/phaseN.md`（覆盖动机、设计权衡、架构图、代码拆解、先进思想、踩坑与验证）。
 
 - 完整索引：[docs/README.md](./docs/README.md)
-- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md) · [Phase 8](./docs/phase8.md)
+- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md) · [Phase 8](./docs/phase8.md) · [Phase 9](./docs/phase9.md)
 
 ---
 
@@ -145,12 +147,12 @@ myos/
 │   ├── drivers/                # uart.c、tty.c、plic.c、virtio_blk.c（规划：virtio_net.c）
 │   ├── mm/                     # dtb.c、pmm.c（含引用计数）、vmm.c（Sv39/CoW）、kmalloc.c
 │   ├── proc/                   # sched.c、elf.c（ELF64/static-PIE/auxv）、syscall.c
-│   ├── fs/                     # vfs.c、initramfs.c/initramfs_blob.S、pipe.c、ext2.c（规划：LRU cache）
+│   ├── fs/                     # vfs.c、initramfs.c/initramfs_blob.S、pipe.c、bcache.c（LRU 块缓存）、ext2.c
 │   ├── net/                    # （规划）Ethernet/ARP/IPv4/ICMP/UDP/DNS/TCP 与 Socket
 │   ├── lib/                    # kprintf.c、string.c、spinlock.c
 │   ├── include/                # 各子系统头文件与 CSR/SBI/ABI 定义
 │   └── kernel/                 # kmain.c 与系统初始化
-└── user/                       # crt0.S、ulib、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ttytest、smptest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test）
+└── user/                       # crt0.S、ulib、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ttytest、smptest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test/phase9test）
 ```
 
 ---

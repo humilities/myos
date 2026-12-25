@@ -64,6 +64,7 @@ C_SRCS := \
 	src/lib/kprintf.c \
 	src/fs/vfs.c \
 	src/fs/pipe.c \
+	src/fs/bcache.c \
 	src/fs/ext2.c \
 	src/fs/initramfs.c \
 	src/proc/elf.c \
@@ -74,7 +75,7 @@ OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
 
-USER_PROGS := hello ls cat forktest echo wc grep binary phase5test sysmon ttytest smptest
+USER_PROGS := hello ls cat forktest echo wc grep binary phase5test phase9test sysmon ttytest smptest
 USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
 BUSYBOX_CACHE := .cache/busybox
 BUSYBOX_APK_NAME := busybox-static-1.38.0-r13.apk
