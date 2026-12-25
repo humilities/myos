@@ -1705,6 +1705,16 @@ size_t sched_format_interrupts(char *buf, size_t cap) {
     }
     fmt_append_str(buf, cap, &pos, " PLIC-uart0\n");
 
+    /* Row 2b: VirtIO-Net PLIC external IRQ */
+    fmt_append_str(buf, cap, &pos, "NET:  ");
+    for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {
+        struct cpu *c = smp_cpu(i);
+        if (!c || !c->online) continue;
+        fmt_append_u64(buf, cap, &pos, c->net_irqs);
+        fmt_append_str(buf, cap, &pos, "  ");
+    }
+    fmt_append_str(buf, cap, &pos, " PLIC-virtio-net\n");
+
     /* Row 3: S-Mode IPI (IRQ 1) */
     fmt_append_str(buf, cap, &pos, "IPI:  ");
     for (int i = 0; i < ncpus && i < MAX_CPUS; i++) {

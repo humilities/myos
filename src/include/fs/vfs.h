@@ -35,6 +35,7 @@ enum vnode_type {
     VNODE_DIR     = 2,
     VNODE_CHARDEV = 3,
     VNODE_PIPE    = 4,
+    VNODE_SOCKET  = 5,
 };
 
 struct vnode;

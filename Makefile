@@ -55,6 +55,7 @@ C_SRCS := \
 	src/drivers/tty.c \
 	src/drivers/plic.c \
 	src/drivers/virtio_blk.c \
+	src/drivers/virtio_net.c \
 	src/mm/dtb.c \
 	src/mm/pmm.c \
 	src/mm/vmm.c \
@@ -67,6 +68,9 @@ C_SRCS := \
 	src/fs/bcache.c \
 	src/fs/ext2.c \
 	src/fs/initramfs.c \
+	src/net/net.c \
+	src/net/tcp.c \
+	src/net/socket.c \
 	src/proc/elf.c \
 	src/proc/sched.c \
 	src/proc/syscall.c
@@ -75,7 +79,7 @@ OBJS := \
 	$(patsubst src/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
 	$(patsubst src/%.c,$(BUILD_DIR)/%.o,$(C_SRCS))
 
-USER_PROGS := hello ls cat forktest echo wc grep binary phase5test phase9test sysmon ttytest smptest
+USER_PROGS := hello ls cat forktest echo wc grep binary phase5test phase9test sysmon ttytest smptest ping nc wget nettest
 USER_BINS  := $(addprefix $(ROOTFS_DIR)/bin/,$(USER_PROGS))
 BUSYBOX_CACHE := .cache/busybox
 BUSYBOX_APK_NAME := busybox-static-1.38.0-r13.apk
@@ -90,6 +94,8 @@ QEMU_FLAGS := -machine virt \
               -global virtio-mmio.force-legacy=false \
               -drive file=$(DISK_IMG),if=none,format=raw,id=x0 \
               -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+              -netdev user,id=net0 \
+              -device virtio-net-device,netdev=net0,bus=virtio-mmio-bus.1 \
               -kernel $(KERNEL_ELF)
 
 .PHONY: all run debug disasm clean

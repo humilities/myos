@@ -79,6 +79,38 @@ typedef int64_t ssize_t;
 #define DT_DIR 4U
 #define DT_REG 8U
 
+/* POSIX Socket constants */
+#define AF_INET      2
+#define SOCK_STREAM  1
+#define SOCK_DGRAM   2
+#define SOCK_RAW     3
+#define IPPROTO_ICMP 1
+#define IPPROTO_TCP  6
+#define IPPROTO_UDP  17
+#define SOL_SOCKET   1
+#define SO_RCVTIMEO  20
+#define SHUT_RD      0
+#define SHUT_WR      1
+#define SHUT_RDWR    2
+
+struct sockaddr_in {
+    uint16_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    uint8_t  sin_zero[8];
+} __attribute__((packed));
+
+static inline uint16_t uhtons(uint16_t x) {
+    return (uint16_t)((x << 8) | (x >> 8));
+}
+
+static inline uint32_t uhtonl(uint32_t x) {
+    return ((x & 0x000000FFU) << 24) |
+           ((x & 0x0000FF00U) << 8)  |
+           ((x & 0x00FF0000U) >> 8)  |
+           ((x & 0xFF000000U) >> 24);
+}
+
 #define WEXITSTATUS(status) (((status) >> 8) & 0xFF)
 
 struct linux_dirent64 {
@@ -184,6 +216,23 @@ void *sys_brk(void *addr);
 void *sys_mmap(void *addr, size_t len, uint32_t prot, uint32_t flags, int fd, size_t off);
 int sys_munmap(void *addr, size_t len);
 int sys_yield(void);
+
+int sys_socket(int domain, int type, int proto);
+int sys_bind(int fd, const struct sockaddr_in *addr, size_t addrlen);
+int sys_listen(int fd, int backlog);
+int sys_accept(int fd, struct sockaddr_in *addr, uint32_t *addrlen);
+int sys_connect(int fd, const struct sockaddr_in *addr, size_t addrlen);
+ssize_t sys_sendto(int fd, const void *buf, size_t len, uint32_t flags,
+                   const struct sockaddr_in *dst, size_t addrlen);
+ssize_t sys_recvfrom(int fd, void *buf, size_t len, uint32_t flags,
+                     struct sockaddr_in *src, uint32_t *addrlen);
+int sys_setsockopt(int fd, int level, int optname, const void *val, size_t len);
+int sys_shutdown(int fd, int how);
+
+/* User-space IPv4 & RFC 1035 DNS helpers */
+int net_parse_ipv4(const char *s, uint32_t *out_be);
+void net_format_ipv4(uint32_t ip_be, char *buf, size_t cap);
+int net_dns_resolve(const char *host, uint32_t dns_ip_be, uint32_t *out_ip_be);
 
 /* Minimal C helpers */
 size_t ustrlen(const char *s);

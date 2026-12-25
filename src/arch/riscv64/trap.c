@@ -4,6 +4,7 @@
 #include "arch/riscv64/sbi.h"
 #include "drivers/plic.h"
 #include "drivers/uart.h"
+#include "drivers/virtio_net.h"
 #include "kprintf.h"
 #include "lib/spinlock.h"
 #include "mm/vmm.h"
@@ -54,14 +55,14 @@ static void handle_external_irq(void) {
     }
 
     mycpu()->ext_irqs++;
-    switch (irq) {
-        case UART0_IRQ:
-            mycpu()->uart_irqs++;
-            uart_handle_irq();
-            break;
-        default:
-            kprintf("[plic] hart %lu unhandled external IRQ %u\n", hartid, irq);
-            break;
+    if (irq == UART0_IRQ) {
+        mycpu()->uart_irqs++;
+        uart_handle_irq();
+    } else if (virtio_net_is_ready() && irq == virtio_net_irq()) {
+        mycpu()->net_irqs++;
+        virtio_net_handle_irq();
+    } else {
+        kprintf("[plic] hart %lu unhandled external IRQ %u\n", hartid, irq);
     }
 
     plic_complete(hartid, irq);

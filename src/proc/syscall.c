@@ -9,6 +9,7 @@
 #include "mm/kmalloc.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "net/socket.h"
 #include "proc/task.h"
 #include "string.h"
 
@@ -135,6 +136,7 @@ static void fill_stat(const struct vnode *vn, struct linux_stat *st) {
         case VNODE_DIR:     st->st_mode = 0040755U; break;
         case VNODE_CHARDEV: st->st_mode = 0020666U; st->st_rdev = 0x0501; break;
         case VNODE_PIPE:    st->st_mode = 0010600U; break;
+        case VNODE_SOCKET:  st->st_mode = 0140755U; break;
         default:            st->st_mode = 0100755U; break;
     }
 }
@@ -427,7 +429,8 @@ static int64_t sys_lseek(int fd, int64_t offset, int whence) {
     if (!f) {
         return -EBADF;
     }
-    if (f->vnode->type == VNODE_PIPE || f->vnode->type == VNODE_CHARDEV) {
+    if (f->vnode->type == VNODE_PIPE || f->vnode->type == VNODE_CHARDEV ||
+        f->vnode->type == VNODE_SOCKET) {
         return -ESPIPE;
     }
     int64_t base = 0;
@@ -495,6 +498,23 @@ static int64_t sys_read(int fd, uintptr_t buf_uptr, size_t count) {
         return 0;
     }
 
+    if (f->vnode->type == VNODE_SOCKET) {
+        struct myos_socket *sk = sock_from_file(f);
+        if (!sk) return -EBADF;
+        size_t chunk = (count > 1500U) ? 1500U : count;
+        uint8_t *kbuf = (uint8_t *)kmalloc(chunk);
+        if (!kbuf) return -ENOMEM;
+        ssize_t n = sock_recvfrom(sk, kbuf, chunk, NULL, (f->flags & O_NONBLOCK) != 0);
+        if (n > 0) {
+            if (copy_to_user(cur->user_pgtbl, buf_uptr, kbuf, (size_t)n) != 0) {
+                kfree(kbuf);
+                return -EFAULT;
+            }
+        }
+        kfree(kbuf);
+        return (int64_t)n;
+    }
+
     if ((f->flags & O_NONBLOCK) &&
         (f->vnode->type == VNODE_CHARDEV || f->vnode->type == VNODE_PIPE)) {
         if ((vfs_poll(f, POLLIN) & (POLLIN | POLLHUP)) == 0) {
@@ -540,6 +560,21 @@ static int64_t sys_write(int fd, uintptr_t buf_uptr, size_t count) {
     }
     if (count == 0) {
         return 0;
+    }
+
+    if (f->vnode->type == VNODE_SOCKET) {
+        struct myos_socket *sk = sock_from_file(f);
+        if (!sk) return -EBADF;
+        size_t chunk = (count > 4096U) ? 4096U : count;
+        uint8_t *kbuf = (uint8_t *)kmalloc(chunk);
+        if (!kbuf) return -ENOMEM;
+        if (copy_from_user(cur->user_pgtbl, kbuf, buf_uptr, chunk) != 0) {
+            kfree(kbuf);
+            return -EFAULT;
+        }
+        ssize_t n = sock_sendto(sk, kbuf, chunk, NULL, (f->flags & O_NONBLOCK) != 0);
+        kfree(kbuf);
+        return (int64_t)n;
     }
 
     uint8_t kbuf[256];
@@ -993,6 +1028,239 @@ static int64_t sys_getrandom(uintptr_t buf_uptr, size_t buflen) {
     return (int64_t)done;
 }
 
+static int64_t sys_socket(int domain, int type, int proto) {
+    struct task_struct *cur = task_current();
+    int err = 0;
+    struct file *f = sock_create_file(domain, type, proto, 0, &err);
+    if (!f) {
+        return err ? (int64_t)err : -ENOMEM;
+    }
+    int fd = task_fd_alloc(cur, f);
+    if (fd < 0) {
+        vfs_close(f);
+        return -EMFILE;
+    }
+    return (int64_t)fd;
+}
+
+static int64_t sys_bind(int fd, uintptr_t addr_uptr, size_t addrlen) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    if (addrlen < sizeof(struct linux_sockaddr_in)) return -EINVAL;
+    struct linux_sockaddr_in sin;
+    if (copy_from_user(cur->user_pgtbl, &sin, addr_uptr, sizeof(sin)) != 0) {
+        return -EFAULT;
+    }
+    return (int64_t)sock_bind(sk, &sin);
+}
+
+static int64_t sys_listen(int fd, int backlog) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    return (int64_t)sock_listen(sk, backlog);
+}
+
+static int64_t sys_accept4(int fd, uintptr_t addr_uptr, uintptr_t addrlen_uptr, uint32_t flags) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+
+    uint32_t fflags = (f->flags & O_NONBLOCK) | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0U);
+    struct linux_sockaddr_in peer;
+    int err = 0;
+    struct file *cf = sock_accept(sk, addr_uptr ? &peer : NULL, fflags, &err);
+    if (!cf) return err ? (int64_t)err : -EAGAIN;
+
+    if (addr_uptr && addrlen_uptr) {
+        uint32_t ulen = 0;
+        if (copy_from_user(cur->user_pgtbl, &ulen, addrlen_uptr, sizeof(ulen)) == 0) {
+            uint32_t clen = (ulen < sizeof(peer)) ? ulen : (uint32_t)sizeof(peer);
+            copy_to_user(cur->user_pgtbl, addr_uptr, &peer, clen);
+            uint32_t actual = (uint32_t)sizeof(peer);
+            copy_to_user(cur->user_pgtbl, addrlen_uptr, &actual, sizeof(actual));
+        }
+    }
+
+    int cfd = task_fd_alloc(cur, cf);
+    if (cfd < 0) {
+        vfs_close(cf);
+        return -EMFILE;
+    }
+    return (int64_t)cfd;
+}
+
+static int64_t sys_connect(int fd, uintptr_t addr_uptr, size_t addrlen) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    if (addrlen < sizeof(struct linux_sockaddr_in)) return -EINVAL;
+    struct linux_sockaddr_in sin;
+    if (copy_from_user(cur->user_pgtbl, &sin, addr_uptr, sizeof(sin)) != 0) {
+        return -EFAULT;
+    }
+    return (int64_t)sock_connect(sk, &sin, (f->flags & O_NONBLOCK) != 0);
+}
+
+static int64_t sys_getsockname(int fd, uintptr_t addr_uptr, uintptr_t addrlen_uptr) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    struct linux_sockaddr_in sin;
+    int rc = sock_getsockname(sk, &sin);
+    if (rc != 0) return rc;
+    uint32_t ulen = 0;
+    if (copy_from_user(cur->user_pgtbl, &ulen, addrlen_uptr, sizeof(ulen)) != 0) return -EFAULT;
+    uint32_t clen = (ulen < sizeof(sin)) ? ulen : (uint32_t)sizeof(sin);
+    if (copy_to_user(cur->user_pgtbl, addr_uptr, &sin, clen) != 0) return -EFAULT;
+    uint32_t actual = (uint32_t)sizeof(sin);
+    copy_to_user(cur->user_pgtbl, addrlen_uptr, &actual, sizeof(actual));
+    return 0;
+}
+
+static int64_t sys_getpeername(int fd, uintptr_t addr_uptr, uintptr_t addrlen_uptr) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    struct linux_sockaddr_in sin;
+    int rc = sock_getpeername(sk, &sin);
+    if (rc != 0) return rc;
+    uint32_t ulen = 0;
+    if (copy_from_user(cur->user_pgtbl, &ulen, addrlen_uptr, sizeof(ulen)) != 0) return -EFAULT;
+    uint32_t clen = (ulen < sizeof(sin)) ? ulen : (uint32_t)sizeof(sin);
+    if (copy_to_user(cur->user_pgtbl, addr_uptr, &sin, clen) != 0) return -EFAULT;
+    uint32_t actual = (uint32_t)sizeof(sin);
+    copy_to_user(cur->user_pgtbl, addrlen_uptr, &actual, sizeof(actual));
+    return 0;
+}
+
+static int64_t sys_sendto(int fd, uintptr_t buf_uptr, size_t len, uint32_t flags,
+                          uintptr_t dest_uptr, size_t addrlen) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    if (len > 4096U) len = 4096U;
+
+    struct linux_sockaddr_in dst;
+    bool has_dst = false;
+    if (dest_uptr != 0) {
+        if (addrlen < sizeof(dst)) return -EINVAL;
+        if (copy_from_user(cur->user_pgtbl, &dst, dest_uptr, sizeof(dst)) != 0) {
+            return -EFAULT;
+        }
+        has_dst = true;
+    }
+
+    uint8_t *kbuf = (uint8_t *)kmalloc(len > 0 ? len : 1);
+    if (!kbuf) return -ENOMEM;
+    if (len > 0 && copy_from_user(cur->user_pgtbl, kbuf, buf_uptr, len) != 0) {
+        kfree(kbuf);
+        return -EFAULT;
+    }
+    bool nb = ((f->flags & O_NONBLOCK) != 0) || ((flags & 0x40U) != 0); /* MSG_DONTWAIT */
+    ssize_t n = sock_sendto(sk, kbuf, len, has_dst ? &dst : NULL, nb);
+    kfree(kbuf);
+    return (int64_t)n;
+}
+
+static int64_t sys_recvfrom(int fd, uintptr_t buf_uptr, size_t len, uint32_t flags,
+                            uintptr_t src_uptr, uintptr_t addrlen_uptr) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    if (len > 4096U) len = 4096U;
+
+    uint8_t *kbuf = (uint8_t *)kmalloc(len > 0 ? len : 1);
+    if (!kbuf) return -ENOMEM;
+
+    struct linux_sockaddr_in src;
+    bool nb = ((f->flags & O_NONBLOCK) != 0) || ((flags & 0x40U) != 0);
+    ssize_t n = sock_recvfrom(sk, kbuf, len, src_uptr ? &src : NULL, nb);
+    if (n > 0) {
+        if (copy_to_user(cur->user_pgtbl, buf_uptr, kbuf, (size_t)n) != 0) {
+            kfree(kbuf);
+            return -EFAULT;
+        }
+    }
+    kfree(kbuf);
+
+    if (n >= 0 && src_uptr && addrlen_uptr) {
+        uint32_t ulen = 0;
+        if (copy_from_user(cur->user_pgtbl, &ulen, addrlen_uptr, sizeof(ulen)) == 0) {
+            uint32_t clen = (ulen < sizeof(src)) ? ulen : (uint32_t)sizeof(src);
+            copy_to_user(cur->user_pgtbl, src_uptr, &src, clen);
+            uint32_t actual = (uint32_t)sizeof(src);
+            copy_to_user(cur->user_pgtbl, addrlen_uptr, &actual, sizeof(actual));
+        }
+    }
+    return (int64_t)n;
+}
+
+static int64_t sys_setsockopt(int fd, int level, int optname,
+                              uintptr_t optval_uptr, size_t optlen) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    uint8_t val[32];
+    if (optlen > sizeof(val)) optlen = sizeof(val);
+    if (optval_uptr && optlen > 0 &&
+        copy_from_user(cur->user_pgtbl, val, optval_uptr, optlen) != 0) {
+        return -EFAULT;
+    }
+    return (int64_t)sock_setsockopt(sk, level, optname, optval_uptr ? val : NULL, optlen);
+}
+
+static int64_t sys_getsockopt(int fd, int level, int optname,
+                              uintptr_t optval_uptr, uintptr_t optlen_uptr) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    uint32_t ulen = 0;
+    if (copy_from_user(cur->user_pgtbl, &ulen, optlen_uptr, sizeof(ulen)) != 0) return -EFAULT;
+    uint8_t val[32];
+    memset(val, 0, sizeof(val));
+    size_t klen = (ulen > sizeof(val)) ? sizeof(val) : ulen;
+    int rc = sock_getsockopt(sk, level, optname, val, &klen);
+    if (rc != 0) return rc;
+    if (optval_uptr && klen > 0 &&
+        copy_to_user(cur->user_pgtbl, optval_uptr, val, klen) != 0) {
+        return -EFAULT;
+    }
+    uint32_t out_len = (uint32_t)klen;
+    copy_to_user(cur->user_pgtbl, optlen_uptr, &out_len, sizeof(out_len));
+    return 0;
+}
+
+static int64_t sys_shutdown(int fd, int how) {
+    struct task_struct *cur = task_current();
+    struct file *f = task_fd_get(cur, fd);
+    if (!f) return -EBADF;
+    struct myos_socket *sk = sock_from_file(f);
+    if (!sk) return -ENOTSOCK;
+    return (int64_t)sock_shutdown(sk, how);
+}
+
 static int64_t sys_brk(uintptr_t addr) {
     struct task_struct *cur = task_current();
     if (addr == 0) {
@@ -1366,6 +1634,49 @@ void syscall_dispatch(struct trap_frame *tf) {
             break;
         case SYS_sysinfo:
             ret = sys_sysinfo((uintptr_t)tf->a0);
+            break;
+        case SYS_socket:
+            ret = sys_socket((int)tf->a0, (int)tf->a1, (int)tf->a2);
+            break;
+        case SYS_bind:
+            ret = sys_bind((int)tf->a0, (uintptr_t)tf->a1, (size_t)tf->a2);
+            break;
+        case SYS_listen:
+            ret = sys_listen((int)tf->a0, (int)tf->a1);
+            break;
+        case SYS_accept:
+            ret = sys_accept4((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2, 0U);
+            break;
+        case SYS_accept4:
+            ret = sys_accept4((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2, (uint32_t)tf->a3);
+            break;
+        case SYS_connect:
+            ret = sys_connect((int)tf->a0, (uintptr_t)tf->a1, (size_t)tf->a2);
+            break;
+        case SYS_getsockname:
+            ret = sys_getsockname((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2);
+            break;
+        case SYS_getpeername:
+            ret = sys_getpeername((int)tf->a0, (uintptr_t)tf->a1, (uintptr_t)tf->a2);
+            break;
+        case SYS_sendto:
+            ret = sys_sendto((int)tf->a0, (uintptr_t)tf->a1, (size_t)tf->a2,
+                             (uint32_t)tf->a3, (uintptr_t)tf->a4, (size_t)tf->a5);
+            break;
+        case SYS_recvfrom:
+            ret = sys_recvfrom((int)tf->a0, (uintptr_t)tf->a1, (size_t)tf->a2,
+                               (uint32_t)tf->a3, (uintptr_t)tf->a4, (uintptr_t)tf->a5);
+            break;
+        case SYS_setsockopt:
+            ret = sys_setsockopt((int)tf->a0, (int)tf->a1, (int)tf->a2,
+                                 (uintptr_t)tf->a3, (size_t)tf->a4);
+            break;
+        case SYS_getsockopt:
+            ret = sys_getsockopt((int)tf->a0, (int)tf->a1, (int)tf->a2,
+                                 (uintptr_t)tf->a3, (uintptr_t)tf->a4);
+            break;
+        case SYS_shutdown:
+            ret = sys_shutdown((int)tf->a0, (int)tf->a1);
             break;
         case SYS_brk:
             ret = sys_brk((uintptr_t)tf->a0);

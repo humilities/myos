@@ -32,6 +32,15 @@
 #define SYS_getpid        172
 #define SYS_getppid       173
 #define SYS_sysinfo       179
+#define SYS_socket        198
+#define SYS_bind          200
+#define SYS_listen        201
+#define SYS_accept        202
+#define SYS_connect       203
+#define SYS_sendto        206
+#define SYS_recvfrom      207
+#define SYS_setsockopt    208
+#define SYS_shutdown      210
 #define SYS_brk           214
 #define SYS_munmap        215
 #define SYS_clone         220
@@ -225,6 +234,190 @@ int sys_munmap(void *addr, size_t len) {
 
 int sys_yield(void) {
     return (int)syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+}
+
+int sys_socket(int domain, int type, int proto) {
+    return (int)syscall6(SYS_socket, domain, type, proto, 0, 0, 0);
+}
+
+int sys_bind(int fd, const struct sockaddr_in *addr, size_t addrlen) {
+    return (int)syscall6(SYS_bind, fd, (int64_t)(uintptr_t)addr, (int64_t)addrlen, 0, 0, 0);
+}
+
+int sys_listen(int fd, int backlog) {
+    return (int)syscall6(SYS_listen, fd, backlog, 0, 0, 0, 0);
+}
+
+int sys_accept(int fd, struct sockaddr_in *addr, uint32_t *addrlen) {
+    return (int)syscall6(SYS_accept, fd, (int64_t)(uintptr_t)addr,
+                         (int64_t)(uintptr_t)addrlen, 0, 0, 0);
+}
+
+int sys_connect(int fd, const struct sockaddr_in *addr, size_t addrlen) {
+    return (int)syscall6(SYS_connect, fd, (int64_t)(uintptr_t)addr, (int64_t)addrlen, 0, 0, 0);
+}
+
+ssize_t sys_sendto(int fd, const void *buf, size_t len, uint32_t flags,
+                   const struct sockaddr_in *dst, size_t addrlen) {
+    return (ssize_t)syscall6(SYS_sendto, fd, (int64_t)(uintptr_t)buf, (int64_t)len,
+                             (int64_t)flags, (int64_t)(uintptr_t)dst, (int64_t)addrlen);
+}
+
+ssize_t sys_recvfrom(int fd, void *buf, size_t len, uint32_t flags,
+                     struct sockaddr_in *src, uint32_t *addrlen) {
+    return (ssize_t)syscall6(SYS_recvfrom, fd, (int64_t)(uintptr_t)buf, (int64_t)len,
+                             (int64_t)flags, (int64_t)(uintptr_t)src, (int64_t)(uintptr_t)addrlen);
+}
+
+int sys_setsockopt(int fd, int level, int optname, const void *val, size_t len) {
+    return (int)syscall6(SYS_setsockopt, fd, level, optname,
+                         (int64_t)(uintptr_t)val, (int64_t)len, 0);
+}
+
+int sys_shutdown(int fd, int how) {
+    return (int)syscall6(SYS_shutdown, fd, how, 0, 0, 0, 0);
+}
+
+int net_parse_ipv4(const char *s, uint32_t *out_be) {
+    if (!s || !out_be) return -1;
+    uint32_t parts[4] = { 0, 0, 0, 0 };
+    int idx = 0;
+    int digits = 0;
+    for (const char *p = s; ; p++) {
+        if (*p >= '0' && *p <= '9') {
+            parts[idx] = parts[idx] * 10U + (uint32_t)(*p - '0');
+            if (parts[idx] > 255U) return -1;
+            digits++;
+        } else if (*p == '.' || *p == '\0') {
+            if (digits == 0) return -1;
+            if (*p == '\0') {
+                if (idx != 3) return -1;
+                break;
+            }
+            if (++idx > 3) return -1;
+            digits = 0;
+        } else {
+            return -1;
+        }
+    }
+    uint32_t host = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    *out_be = uhtonl(host);
+    return 0;
+}
+
+void net_format_ipv4(uint32_t ip_be, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    uint32_t h = uhtonl(ip_be);
+    uint32_t oct[4] = { (h >> 24) & 0xFFU, (h >> 16) & 0xFFU, (h >> 8) & 0xFFU, h & 0xFFU };
+    size_t pos = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i > 0 && pos + 1 < cap) buf[pos++] = '.';
+        char tmp[4];
+        int n = 0;
+        uint32_t v = oct[i];
+        if (v == 0) tmp[n++] = '0';
+        else { while (v > 0) { tmp[n++] = (char)('0' + (v % 10U)); v /= 10U; } }
+        while (n > 0 && pos + 1 < cap) buf[pos++] = tmp[--n];
+    }
+    buf[pos] = '\0';
+}
+
+static size_t dns_skip_name(const uint8_t *msg, size_t len, size_t off) {
+    while (off < len) {
+        uint8_t b = msg[off];
+        if (b == 0) return off + 1;
+        if ((b & 0xC0U) == 0xC0U) return (off + 2 <= len) ? (off + 2) : len;
+        off += 1U + b;
+    }
+    return len;
+}
+
+int net_dns_resolve(const char *host, uint32_t dns_ip_be, uint32_t *out_ip_be) {
+    if (!host || !out_ip_be) return -1;
+    if (net_parse_ipv4(host, out_ip_be) == 0) {
+        return 0;
+    }
+    if (ustrcmp(host, "localhost") == 0) {
+        *out_ip_be = uhtonl(0x7F000001U);
+        return 0;
+    }
+    if (dns_ip_be == 0) {
+        dns_ip_be = uhtonl(0x0A000203U); /* 10.0.2.3 (QEMU SLIRP DNS) */
+    }
+
+    uint8_t q[512];
+    umemset(q, 0, sizeof(q));
+    uint16_t txid = (uint16_t)(0x5300U + (uint16_t)(sys_getpid() & 0xFF));
+    q[0] = (uint8_t)(txid >> 8);
+    q[1] = (uint8_t)(txid & 0xFFU);
+    q[2] = 0x01U; /* RD = 1 */
+    q[5] = 0x01U; /* QDCOUNT = 1 */
+
+    size_t pos = 12;
+    const char *p = host;
+    while (*p) {
+        const char *dot = p;
+        while (*dot && *dot != '.') dot++;
+        size_t llen = (size_t)(dot - p);
+        if (llen == 0 || llen > 63 || pos + 1 + llen + 5 >= sizeof(q)) {
+            return -1;
+        }
+        q[pos++] = (uint8_t)llen;
+        umemcpy(q + pos, p, llen);
+        pos += llen;
+        p = (*dot == '.') ? (dot + 1) : dot;
+    }
+    q[pos++] = 0x00U;
+    q[pos++] = 0x00U; q[pos++] = 0x01U; /* QTYPE = A */
+    q[pos++] = 0x00U; q[pos++] = 0x01U; /* QCLASS = IN */
+
+    int fd = sys_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return -1;
+
+    int64_t tv[2] = { 2, 0 }; /* 2s receive timeout */
+    sys_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv, sizeof(tv));
+
+    struct sockaddr_in dst;
+    umemset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port   = uhtons(53);
+    dst.sin_addr   = dns_ip_be;
+
+    if (sys_sendto(fd, q, pos, 0, &dst, sizeof(dst)) < 0) {
+        sys_close(fd);
+        return -1;
+    }
+
+    uint8_t resp[512];
+    ssize_t rlen = sys_recvfrom(fd, resp, sizeof(resp), 0, (struct sockaddr_in *)0, (uint32_t *)0);
+    sys_close(fd);
+    if (rlen < 12) return -1;
+
+    uint16_t r_id = (uint16_t)(((uint16_t)resp[0] << 8) | resp[1]);
+    uint16_t qdcount = (uint16_t)(((uint16_t)resp[4] << 8) | resp[5]);
+    uint16_t ancount = (uint16_t)(((uint16_t)resp[6] << 8) | resp[7]);
+    if (r_id != txid || ancount == 0) return -1;
+
+    size_t off = 12;
+    for (uint16_t i = 0; i < qdcount && off < (size_t)rlen; i++) {
+        off = dns_skip_name(resp, (size_t)rlen, off);
+        off += 4;
+    }
+    for (uint16_t i = 0; i < ancount && off < (size_t)rlen; i++) {
+        off = dns_skip_name(resp, (size_t)rlen, off);
+        if (off + 10 > (size_t)rlen) break;
+        uint16_t rtype  = (uint16_t)(((uint16_t)resp[off] << 8) | resp[off + 1]);
+        uint16_t rclass = (uint16_t)(((uint16_t)resp[off + 2] << 8) | resp[off + 3]);
+        uint16_t rdlen  = (uint16_t)(((uint16_t)resp[off + 8] << 8) | resp[off + 9]);
+        off += 10;
+        if (off + rdlen > (size_t)rlen) break;
+        if (rtype == 1U && rclass == 1U && rdlen == 4U) {
+            umemcpy(out_ip_be, resp + off, 4);
+            return 0;
+        }
+        off += rdlen;
+    }
+    return -1;
 }
 
 size_t ustrlen(const char *s) {

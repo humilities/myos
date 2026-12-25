@@ -45,7 +45,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 
 ## 4. 分阶段开发路线图（Milestones）
 
-### 已完成阶段（Phase 0–9）
+### 已完成阶段（Phase 0–10）
 
 #### Phase 0：点火起飞 —— S-Mode 与串口输出
 - [x] 编写 `Makefile` 与链接脚本 `linker.ld`（内核入口地址 `0x80200000`，符合 OpenSBI 约定）。
@@ -110,16 +110,12 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 - [x] 在复杂读写、断电/重启场景下持续保证 **`e2fsck -fn` 零错误**（Pass 1–5 全部 0 错误，修复小 `i_dtime` 被误判为 orphan 链表问题）。
 - [x] 实现动态 **`/proc/<pid>/*`**（`status`/`cmdline`/`stat`/`maps`）、**`/proc/stat`**、**`/proc/loadavg`**、**`/proc/bcache`** 与 **`/proc/interrupts`**，原生驱动 BusyBox **`ps`** 与 **`top`**。
 
----
-
-### 规划阶段（Phase 10：终端优先 SOTA 路线图）
-
 #### Phase 10：VirtIO-Net 网卡与轻量级 TCP/IP 协议栈
 **目标**：让 MyOS 接入现代网络，在纯终端里实现真正联网。
-- [ ] 实现现代 **VirtIO-Net MMIO v2** 驱动（收发 virtqueue 环形缓冲区），对接 QEMU SLIRP 用户态网络。
-- [ ] 实现分层协议栈：**Ethernet → ARP → IPv4 → ICMP / UDP / DNS → 基础 TCP 状态机**。
-- [ ] 对齐 Linux **POSIX Socket 系统调用**（`socket`/`bind`/`connect`/`listen`/`accept`/`sendto`/`recvfrom`/`setsockopt`/`getsockopt` 等）。
-- [ ] 在终端跑通 **`ping`**、**DNS 解析**、**`nc`** 与 **`wget`**（HTTP 请求与文件下载到 `/tmp` 或 `/disk`）。
+- [x] 实现现代 **VirtIO-Net MMIO v2** 驱动（16×2 KiB RX / TX 环形缓冲与 PLIC 硬件中断驱动 RX），对接 QEMU SLIRP 用户态网络。
+- [x] 实现分层自研协议栈：**Ethernet → ARP（16 槽缓存 + Pending 挂起包）→ IPv4（含软件环回）→ ICMP / UDP / RFC 1035 DNS → 完整 TCP 状态机**（16 KiB RX / 8 KiB TX、MSS 分段、RTO 重传、`netd` 后台线程）。
+- [x] 接入 VFS `VNODE_SOCKET` 并对齐 Linux **POSIX Socket 系统调用**（`socket`/`bind`/`connect`/`listen`/`accept`/`accept4`/`sendto`/`recvfrom`/`setsockopt`/`getsockopt`/`getsockname`/`getpeername`/`shutdown` + `read`/`write`/`ppoll`）与 `/proc/net`。
+- [x] 100% 自研终端网络工具 **`/bin/ping`**、**`/bin/nc`**、**`/bin/wget`** 与 **`/bin/nettest`**，实测跑通公网 DNS 解析（`example.com`）、ICMP Ping、TCP 双向流与多段 MSS HTTP 下载直写 `/tmp` 与 Ext2 `/disk`（`e2fsck -fn` 零错误）。
 
 ---
 
@@ -128,7 +124,7 @@ sudo apt install -y build-essential gcc-riscv64-linux-gnu qemu-system-riscv gdb-
 > **强制规范**：每完成一个 Phase，必须同步编写对应的 `docs/phaseN.md`（覆盖动机、设计权衡、架构图、代码拆解、先进思想、踩坑与验证）。
 
 - 完整索引：[docs/README.md](./docs/README.md)
-- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md) · [Phase 8](./docs/phase8.md) · [Phase 9](./docs/phase9.md)
+- 已归档：[Phase 0](./docs/phase0.md) · [Phase 1](./docs/phase1.md) · [Phase 2](./docs/phase2.md) · [Phase 3](./docs/phase3.md) · [Phase 4](./docs/phase4.md) · [Phase 5](./docs/phase5.md) · [Phase 6](./docs/phase6.md) · [Phase 7](./docs/phase7.md) · [Phase 8](./docs/phase8.md) · [Phase 9](./docs/phase9.md) · [Phase 10](./docs/phase10.md)
 
 ---
 
@@ -144,15 +140,15 @@ myos/
 ├── src/
 │   ├── boot/                   # entry.S 启动汇编
 │   ├── arch/riscv64/           # sbi.c、smp.c/smp_entry.S、trap_entry.S/trap.c、switch.S、fpu.S
-│   ├── drivers/                # uart.c、tty.c、plic.c、virtio_blk.c（规划：virtio_net.c）
+│   ├── drivers/                # uart.c、tty.c、plic.c、virtio_blk.c、virtio_net.c
 │   ├── mm/                     # dtb.c、pmm.c（含引用计数）、vmm.c（Sv39/CoW）、kmalloc.c
 │   ├── proc/                   # sched.c、elf.c（ELF64/static-PIE/auxv）、syscall.c
 │   ├── fs/                     # vfs.c、initramfs.c/initramfs_blob.S、pipe.c、bcache.c（LRU 块缓存）、ext2.c
-│   ├── net/                    # （规划）Ethernet/ARP/IPv4/ICMP/UDP/DNS/TCP 与 Socket
+│   ├── net/                    # net.c（Ethernet/ARP/IPv4/ICMP/UDP）、tcp.c（TCP 状态机）、socket.c（VFS Socket）
 │   ├── lib/                    # kprintf.c、string.c、spinlock.c
 │   ├── include/                # 各子系统头文件与 CSR/SBI/ABI 定义
 │   └── kernel/                 # kmain.c 与系统初始化
-└── user/                       # crt0.S、ulib、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ttytest、smptest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test/phase9test）
+└── user/                       # crt0.S、ulib（含 DNS 解析）、user.ld、binary（自研 SOTA Shell）、sysmon（TUI）、ping/nc/wget、ttytest/smptest/nettest 及自研工具（echo/ls/cat/wc/grep/forktest/phase5test/phase9test）
 ```
 
 ---

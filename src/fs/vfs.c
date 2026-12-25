@@ -6,6 +6,7 @@
 #include "lib/spinlock.h"
 #include "mm/kmalloc.h"
 #include "mm/pmm.h"
+#include "net/net.h"
 #include "proc/task.h"
 #include "string.h"
 
@@ -206,6 +207,16 @@ static ssize_t proc_bcache_read(struct vnode *vn, size_t offset, void *buf, size
     return slice_read(tmp, len, offset, buf, count);
 }
 
+static ssize_t proc_net_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
+    UNUSED(vn);
+    char *tmp = (char *)kmalloc(2048);
+    if (!tmp) return -1;
+    size_t len = net_format_proc(tmp, 2048);
+    ssize_t n = slice_read(tmp, len, offset, buf, count);
+    kfree(tmp);
+    return n;
+}
+
 static ssize_t proc_pid_status_read(struct vnode *vn, size_t offset, void *buf, size_t count) {
     int pid = (int)(uintptr_t)vn->priv;
     char *tmp = (char *)kmalloc(1024);
@@ -249,6 +260,7 @@ static const struct vnode_ops g_proc_stat_ops       = { .read = proc_stat_read }
 static const struct vnode_ops g_proc_loadavg_ops    = { .read = proc_loadavg_read };
 static const struct vnode_ops g_proc_interrupts_ops = { .read = proc_interrupts_read };
 static const struct vnode_ops g_proc_bcache_ops     = { .read = proc_bcache_read };
+static const struct vnode_ops g_proc_net_ops        = { .read = proc_net_read };
 static const struct vnode_ops g_proc_pid_status_ops  = { .read = proc_pid_status_read };
 static const struct vnode_ops g_proc_pid_cmdline_ops = { .read = proc_pid_cmdline_read };
 static const struct vnode_ops g_proc_pid_stat_ops    = { .read = proc_pid_stat_read };
@@ -535,6 +547,7 @@ void vfs_init(void) {
     vfs_add_file("/proc/loadavg",    VNODE_FILE, &g_proc_loadavg_ops,    NULL, 0);
     vfs_add_file("/proc/interrupts", VNODE_FILE, &g_proc_interrupts_ops, NULL, 0);
     vfs_add_file("/proc/bcache",     VNODE_FILE, &g_proc_bcache_ops,     NULL, 0);
+    vfs_add_file("/proc/net",        VNODE_FILE, &g_proc_net_ops,        NULL, 0);
 }
 
 int vfs_resolve_path(const char *cwd, const char *input, char *out, size_t out_size) {

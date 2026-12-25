@@ -6,6 +6,7 @@
 #include "drivers/tty.h"
 #include "drivers/uart.h"
 #include "drivers/virtio_blk.h"
+#include "drivers/virtio_net.h"
 #include "fs/bcache.h"
 #include "fs/ext2.h"
 #include "fs/vfs.h"
@@ -15,6 +16,7 @@
 #include "mm/kmalloc.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "net/net.h"
 #include "proc/task.h"
 #include "string.h"
 #include "types.h"
@@ -42,7 +44,7 @@ static void print_banner(uint64_t hartid, uintptr_t dtb_addr) {
     kprintf("\n");
     kprintf("==================================================\n");
     kprintf("   MyOS (RISC-V 64 / Linux-like Kernel)           \n");
-    kprintf("   Phase 0-9: SMP + Ext2/LRU + procfs + binary    \n");
+    kprintf("   Phase 0-10: SMP + Ext2 + TCP/IP + binary shell \n");
     kprintf("==================================================\n");
     kprintf("[boot] hartid      : %lu\n", hartid);
     kprintf("[boot] dtb address : 0x%016lx\n", (uint64_t)dtb_addr);
@@ -480,6 +482,31 @@ static int count_bits32(uint32_t x) {
     return c;
 }
 
+static void net_self_test(void) {
+    kprintf("[test] running net self-test (/bin/nettest)...\n");
+
+    if (net_is_ready()) {
+        uint64_t rtt = 0;
+        if (net_ping_ipv4(NET_GATEWAY_IP, 1, 2000, &rtt) != 0) {
+            panic("nettest: kernel ICMP ping to gateway 10.0.2.2 failed");
+        }
+        kprintf("[test] kernel ping 10.0.2.2 OK (rtt=%lu ms)\n", rtt);
+    }
+
+    char *argv[] = { "/bin/nettest", NULL };
+    int pid = user_spawn("/bin/nettest", 1, argv);
+    if (pid < 0) {
+        panic("nettest: failed to spawn /bin/nettest");
+    }
+    int code = -1;
+    int wpid = task_wait(pid, &code);
+    if (wpid != pid || code != 0) {
+        panic("nettest: /bin/nettest failed (wpid=%d code=%d)", wpid, code);
+    }
+
+    kprintf("[test] net self-test passed!\n");
+}
+
 static void smp_self_test(void) {
     struct pmm_stats p_before, p_after;
     struct kmalloc_stats k_before, k_after;
@@ -612,6 +639,9 @@ static void print_help(void) {
     kprintf("  diskinfo            - Show Ext2 /disk and LRU bcache status\n");
     kprintf("  bcache              - Show LRU Block Cache statistics\n");
     kprintf("  sync                - Flush dirty Ext2 blocks via bcache_sync\n");
+    kprintf("  netinfo             - Show VirtIO-Net, ARP cache, and socket status\n");
+    kprintf("  ping [ip]           - Run /bin/ping in U-Mode\n");
+    kprintf("  nettest             - Run TCP/IP & POSIX socket self-test\n");
     kprintf("  ls [path]           - Run /bin/ls in U-Mode\n");
     kprintf("  cat <path>          - Run /bin/cat in U-Mode\n");
     kprintf("  exec <path> [args]  - Run an ELF64 binary in U-Mode\n");
@@ -696,6 +726,18 @@ static void run_command(const char *cmd) {
     } else if (strcmp(argv[0], "sync") == 0) {
         int rc = ext2_sync();
         kprintf("sync: %s\n", (rc == 0) ? "ok" : "failed");
+    } else if (strcmp(argv[0], "netinfo") == 0) {
+        net_print_info();
+    } else if (strcmp(argv[0], "ping") == 0) {
+        argv[0] = "/bin/ping";
+        if (argc == 1) {
+            char *uargv[] = { "/bin/ping", "10.0.2.2", NULL };
+            run_user_cmd("/bin/ping", 2, uargv);
+        } else {
+            run_user_cmd("/bin/ping", argc, argv);
+        }
+    } else if (strcmp(argv[0], "nettest") == 0) {
+        net_self_test();
     } else if (strcmp(argv[0], "ls") == 0) {
         char *uargv[] = { "/bin/ls", (argc > 1) ? argv[1] : "/", NULL };
         run_user_cmd("/bin/ls", (argc > 1) ? 2 : 1, uargv);
@@ -795,6 +837,7 @@ static void kconsole_thread(void *arg) {
     tty_self_test();
     binary_self_test();
     smp_self_test();
+    net_self_test();
 
     debug_console_loop();
 }
@@ -842,12 +885,20 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
         ext2_mount("/disk");
     }
 
+    /* Phase 10: VirtIO-Net MMIO v2 driver and TCP/IP stack */
+    virtio_net_init();
+    net_init();
+
     /* Phase 1: PLIC external IRQ and SBI timer IRQ (+ Phase 8 SSIE for IPI) */
     plic_init();
     plic_init_hart(hartid);
     plic_enable_irq(hartid, UART0_IRQ, 1U);
+    if (virtio_net_is_ready()) {
+        plic_enable_irq(hartid, virtio_net_irq(), 1U);
+    }
     csr_set(sie, SIE_SEIE | SIE_SSIE);
-    kprintf("[init] PLIC configured (UART0 IRQ=%u enabled)\n", UART0_IRQ);
+    kprintf("[init] PLIC configured (UART0 IRQ=%u%s)\n",
+            UART0_IRQ, virtio_net_is_ready() ? " + VirtIO-Net IRQ enabled" : "");
 
     timer_init();
     kprintf("[init] SBI timer armed (%lu Hz)\n", TIMER_FREQ_HZ);
@@ -855,6 +906,7 @@ void kmain(uint64_t hartid, uintptr_t dtb_addr) {
     /* Phase 3 & 8: Scheduler, secondary hart HSM bring-up, and console thread */
     sched_init();
     smp_boot_secondaries(&g_mem_info);
+    net_start_daemon();
 
     int kcon_pid = kthread_create("kconsole", kconsole_thread, NULL);
     if (kcon_pid < 0) {
